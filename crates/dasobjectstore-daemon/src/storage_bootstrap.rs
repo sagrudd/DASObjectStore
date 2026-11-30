@@ -27,6 +27,7 @@ const LOCK: &str = "/run/lock/dasobjectstore-storage-bootstrap.lock";
 const MOUNT_ROOT: &str = "/srv/dasobjectstore";
 const SSD_MOUNT: &str = "/srv/dasobjectstore/ssd";
 const HDD_MOUNT: &str = "/srv/dasobjectstore/hdd/disk-hdd-01";
+const BOOTSTRAP_LIVE_METADATA: &str = "/srv/dasobjectstore/ssd/.dasobjectstore/live.sqlite";
 const MINIMUM_DEVICE_BYTES: u64 = 1024 * 1024 * 1024;
 const RESUME_REFORMAT_CONFIRMATION: &str = "confirm resume reformat das";
 
@@ -61,6 +62,93 @@ struct BootstrapJournal {
     schema_version: u8,
     ssd: BootstrapDeviceIdentity,
     hdd: BootstrapDeviceIdentity,
+}
+
+/// Complete the initial disk catalogue after the packaged mount verifier passes.
+/// The original bootstrap wrote the mounted enclosure and pool, but no disk rows.
+pub(super) fn register_verified_bootstrap_disks(
+    manifest: &Path,
+    live_metadata: &Path,
+    recorded_at: &str,
+) -> Result<(), String> {
+    if manifest != Path::new(MANIFEST) || live_metadata != Path::new(BOOTSTRAP_LIVE_METADATA) {
+        return Ok(());
+    }
+    let manifest = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(manifest)
+        .map_err(|error| format!("cannot open verified storage manifest: {error}"))?;
+    let metadata = manifest
+        .metadata()
+        .map_err(|error| format!("cannot inspect verified storage manifest: {error}"))?;
+    if !metadata.is_file()
+        || metadata.uid() != 0
+        || metadata.nlink() != 1
+        || metadata.mode() & 0o022 != 0
+    {
+        return Err("verified storage manifest has unexpected ownership or permissions".into());
+    }
+    let storage: Value = serde_json::from_reader(manifest)
+        .map_err(|error| format!("cannot decode verified storage manifest: {error}"))?;
+    if !is_bootstrap_enclosure(&storage) {
+        return Ok(());
+    }
+    if register_empty_pool_disks(live_metadata, recorded_at)
+        .map_err(|error| format!("initial managed disk registration failed: {error}"))?
+    {
+        eprintln!("DASObjectStore registered the verified bootstrap SSD and HDD");
+    }
+    Ok(())
+}
+
+fn is_bootstrap_enclosure(storage: &Value) -> bool {
+    let Some(hdds) = storage["hdds"].as_array() else {
+        return false;
+    };
+    let [hdd] = hdds.as_slice() else {
+        return false;
+    };
+    let ssd = &storage["ssd"];
+    storage["schema_version"] == 1
+        && ssd["path"] == SSD_MOUNT
+        && ssd["role"] == "ssd"
+        && ssd["label"] == "DOS_SSD"
+        && ssd["filesystem"] == "ext4"
+        && hdd["path"] == HDD_MOUNT
+        && hdd["role"] == "hdd:disk-hdd-01"
+        && hdd["label"] == "DOS_HDD_01"
+        && hdd["filesystem"] == "ext4"
+        && ssd["uuid"] != hdd["uuid"]
+}
+
+fn register_empty_pool_disks(path: &Path, recorded_at: &str) -> rusqlite::Result<bool> {
+    use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+    let mut connection = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    connection.pragma_update(None, "foreign_keys", true)?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let registered = transaction.execute(
+        "INSERT INTO disks (disk_id, pool_id, role, state, created_at_utc, updated_at_utc)
+         SELECT members.disk_id, pools.pool_id, members.role, 'Healthy', ?1, ?1
+         FROM pools CROSS JOIN (
+             SELECT 'disk-ssd-01' AS disk_id, 'ingest_ssd' AS role
+             UNION ALL SELECT 'disk-hdd-01', 'hdd_capacity'
+         ) AS members
+         WHERE pools.state = 'New'
+           AND (SELECT COUNT(*) FROM pools) = 1
+           AND NOT EXISTS (SELECT 1 FROM disks)
+           AND NOT EXISTS (SELECT 1 FROM pool_state_markers)
+           AND NOT EXISTS (SELECT 1 FROM stores)
+           AND NOT EXISTS (SELECT 1 FROM objects)
+           AND NOT EXISTS (SELECT 1 FROM placements)
+           AND NOT EXISTS (SELECT 1 FROM ingest_jobs)",
+        [recorded_at],
+    )?;
+    transaction.commit()?;
+    Ok(registered == 2)
 }
 
 pub(super) fn run(args: &[String]) -> Result<(), String> {
@@ -1131,8 +1219,86 @@ impl BootstrapArgs {
 
 #[cfg(test)]
 mod tests {
-    use super::{partition_path, BootstrapArgs};
+    use super::{
+        initialize_pool, partition_path, register_empty_pool_disks, BootstrapArgs, PoolId,
+        PoolInitOptions, HDD_MOUNT, SSD_MOUNT,
+    };
     use std::path::Path;
+
+    #[test]
+    fn registers_verified_bootstrap_roles_once_and_preserves_lifecycle_changes() {
+        let root = std::env::temp_dir().join(format!("das-register-{}", uuid::Uuid::new_v4()));
+        let options = PoolInitOptions::new(&root, PoolId::new("pool-test").unwrap(), "first");
+        let pool = initialize_pool(&options).unwrap();
+        let path = pool.live_sqlite_path;
+        assert!(register_empty_pool_disks(&path, "first").unwrap());
+
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        let disks: Vec<(String, String, String)> = connection
+            .prepare("SELECT disk_id,role,state FROM disks ORDER BY disk_id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            disks,
+            [
+                (
+                    "disk-hdd-01".into(),
+                    "hdd_capacity".into(),
+                    "Healthy".into()
+                ),
+                ("disk-ssd-01".into(), "ingest_ssd".into(), "Healthy".into()),
+            ]
+        );
+        connection
+            .execute(
+                "UPDATE disks SET state='Retired' WHERE role='hdd_capacity'",
+                [],
+            )
+            .unwrap();
+        assert!(!register_empty_pool_disks(&path, "restart").unwrap());
+        let state: String = connection
+            .query_row(
+                "SELECT state FROM disks WHERE role='hdd_capacity'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "Retired");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn refuses_to_seed_an_existing_pool_with_store_metadata() {
+        let root = std::env::temp_dir().join(format!("das-register-{}", uuid::Uuid::new_v4()));
+        let options = PoolInitOptions::new(&root, PoolId::new("pool-test").unwrap(), "first");
+        let pool = initialize_pool(&options).unwrap();
+        let path = pool.live_sqlite_path;
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection.execute(
+            "INSERT INTO stores VALUES ('store-test', 'pool-test', 'archive', '{}', 'first', 'first')",
+            [],
+        ).unwrap();
+        assert!(!register_empty_pool_disks(&path, "restart").unwrap());
+        assert!(dasobjectstore_metadata::list_assurance_disk_states(&path)
+            .unwrap()
+            .is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recognizes_only_the_packaged_bootstrap_enclosure() {
+        let mut storage = serde_json::json!({
+            "schema_version": 1,
+            "ssd": {"path": SSD_MOUNT, "role": "ssd", "label": "DOS_SSD", "filesystem": "ext4", "uuid": "ssd-uuid"},
+            "hdds": [{"path": HDD_MOUNT, "role": "hdd:disk-hdd-01", "label": "DOS_HDD_01", "filesystem": "ext4", "uuid": "hdd-uuid"}]
+        });
+        assert!(super::is_bootstrap_enclosure(&storage));
+        storage["hdds"][0]["uuid"] = storage["ssd"]["uuid"].clone();
+        assert!(!super::is_bootstrap_enclosure(&storage));
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

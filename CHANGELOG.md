@@ -3,6 +3,7 @@
 ## 0.188.14
 
 - Publish the live DAS HTTP plug-in socket to the existing Monas service group so the admitted DAS product route can open.
+- Register verified first-install SSD and HDD roles in an empty bootstrap pool so the daemon can report readiness.
 
 ## 0.188.13
 

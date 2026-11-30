@@ -83,6 +83,10 @@ This one-shot daemon mode prepares the enclosure, initializes the SSD pool
 metadata and writes UUID-based persistent mounts. It initializes the empty
 store registry only if the file is absent and publishes the managed-storage
 manifest with daemon read access before starting the verifier and daemon.
+On daemon startup, the verified bootstrap SSD and HDD are registered in the
+initial empty pool. This also completes earlier bootstraps that left the
+catalogue empty. Existing disk lifecycle records and pools containing store
+metadata are preserved.
 Existing registries are preserved. A root-owned journal
 binds an interrupted operation to the original device paths, device numbers,
 sizes and sysfs identities. Resume only that operation with the same device
