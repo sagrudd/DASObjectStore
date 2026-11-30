@@ -817,12 +817,17 @@ fn systemd_service_uses_packaged_identity_and_paths() {
 fn web_systemd_service_uses_packaged_config_and_identity() {
     assert_contains(WEB_SERVICE, &format!("User={DEFAULT_DAEMON_SERVICE_USER}"));
     assert_contains(WEB_SERVICE, &format!("Group={DEFAULT_DAEMON_GROUP}"));
+    assert_contains(WEB_SERVICE, "SupplementaryGroups=mnemosyne-pistis-das");
     assert_contains(WEB_SERVICE, "NoNewPrivileges=false");
     assert_not_contains(WEB_SERVICE, "RuntimeDirectory=dasobjectstore");
     assert_not_contains(WEB_SERVICE, "StateDirectory=dasobjectstore");
     assert_contains(
         WEB_SERVICE,
         "ExecStart=/usr/bin/dasobjectstore-server --config /opt/dasobjectstore/config.json --generate-missing-tls",
+    );
+    assert_contains(
+        WEB_SERVICE,
+        "ExecStartPost=/usr/libexec/dasobjectstore/manage-monas-access-boundary publish-plugin-socket",
     );
     assert_contains(WEB_SERVICE, "Requires=dasobjectstored.service");
     assert_contains(WEB_SERVICE, "Slice=dasobjectstore-control.slice");

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.188.14
+
+- Publish the live DAS HTTP plug-in socket to the existing Monas service group so the admitted DAS product route can open.
+
 ## 0.188.13
 
 - Keep packaged application files under a root-owned directory and keep the TLS state writable by DAS.
