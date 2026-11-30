@@ -266,13 +266,6 @@ fn run() -> Result<(), String> {
     let profile_registry = profile_binding_registry_path(&config.state_dir);
     let startup_timestamp = current_utc_timestamp();
     let live_sqlite_path = profile_catalogue_live_sqlite_path();
-    if let Some(manifest) = verified_storage_manifest {
-        storage_bootstrap::register_verified_bootstrap_disks(
-            &manifest,
-            &live_sqlite_path,
-            &startup_timestamp,
-        )?;
-    }
     let logical_identity_migration_applied =
         dasobjectstore_metadata::logical_identity_migration_applied(&live_sqlite_path).map_err(
             |error| format!("logical object identity migration evidence failed: {error}"),
@@ -324,6 +317,13 @@ fn run() -> Result<(), String> {
             logical_identity_backfill.placements,
             logical_identity_backfill.needs_review
         );
+    }
+    if let Some(manifest) = verified_storage_manifest {
+        storage_bootstrap::register_verified_bootstrap_disks(
+            &manifest,
+            &live_sqlite_path,
+            &startup_timestamp,
+        )?;
     }
     let ingest_capacity_recovery =
         dasobjectstore_metadata::reconcile_abandoned_ingest_disk_capacity_claims_at_startup(
