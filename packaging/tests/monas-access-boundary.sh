@@ -25,21 +25,44 @@ case "$path" in */stores.json|*/appliance-identity.json) mode=640;; */dasobjects
 [ ! -e "$TEST_STATE/identity-legacy-mode" ] || { case "$path" in */appliance-identity.json) mode=650;; esac; }
 [ ! -e "$TEST_STATE/private-shared" ] || { case "$path" in */auth|*/srv/dasobjectstore|*/tls) group=mnemosyne-pistis-das;; esac; }
 links=1; [ ! -e "$TEST_STATE/identity-hardlink" ] || links=2
-case "$format" in %U) echo "$owner";; %G) echo "$group";; %a) echo "$mode";; %h) echo "$links";; *) exit 64;; esac
+if [ "$path" = "$TEST_PLUGIN" ]; then
+    group=dasobjectstore
+    [ ! -e "$TEST_STATE/plugin-shared" ] || group=mnemosyne-pistis-das
+    [ ! -e "$TEST_STATE/plugin-public-mode" ] || mode=777
+    [ ! -e "$TEST_STATE/plugin-ready-mode" ] || mode=660
+    [ ! -e "$TEST_STATE/plugin-wrong-owner" ] || owner=root
+    [ ! -e "$TEST_STATE/plugin-wrong-group" ] || group=root
+    [ ! -e "$TEST_STATE/plugin-hardlink" ] || links=2
+fi
+case "$format" in
+    %U) echo "$owner";; %G) echo "$group";; %a) echo "$mode";; %h) echo "$links";;
+    %G:%a) echo "$group:$mode";; %d:%i) echo 1:42;; *) exit 64;;
+esac
 EOF
 cat >"$bin/ss" <<'EOF'
 #!/bin/sh
 [ ! -e "$TEST_STATE/live" ] || printf 'u_str LISTEN 0 4096 %s 1 * 0\n' "$TEST_SOCKET"
+[ ! -e "$TEST_STATE/plugin-live" ] || printf 'u_str LISTEN 0 4096 %s 2 * 0\n' "$TEST_PLUGIN"
 EOF
 cat >"$bin/chgrp" <<'EOF'
 #!/bin/sh
 set -eu
+if [ "$#" = 3 ]; then
+    [ "$1" = -h ] && [ "$2" = mnemosyne-pistis-das ] && [ "$3" = "$TEST_PLUGIN" ]
+    touch "$TEST_STATE/plugin-shared"
+    exit
+fi
 [ "$1" = mnemosyne-pistis-das ] && { [ "$2" = "$TEST_SOCKET" ] || [ "$2" = "$TEST_IDENTITY" ]; }
 [ "$2" != "$TEST_IDENTITY" ] || rm -f "$TEST_STATE/identity-private-group"
 EOF
 cat >"$bin/chmod" <<'EOF'
 #!/bin/sh
 set -eu
+if [ "$2" = "$TEST_PLUGIN" ]; then
+    [ "$1" = 0660 ] && [ -e "$TEST_STATE/plugin-shared" ]
+    touch "$TEST_STATE/plugin-ready-mode"
+    exit
+fi
 [ "$1" = 0640 ] && [ "$2" = "$TEST_IDENTITY" ]
 rm -f "$TEST_STATE/identity-legacy-mode"
 EOF
@@ -48,7 +71,8 @@ cat >"$bin/unlink" <<'EOF'
 [ "$1" = "$TEST_SOCKET" ] && /bin/unlink "$1"
 EOF
 chmod 0755 "$bin"/*
-run() { TEST_STATE="$state" TEST_SOCKET="$root/run/dasobjectstore/dasobjectstored.sock" TEST_IDENTITY="$root/var/lib/dasobjectstore/appliance-identity.json" PATH="$bin:$PATH" "$helper" --test-root "$root" "$1"; }
+plugin="$root/run/dasobjectstore/plugin-process.sock"
+run() { TEST_STATE="$state" TEST_SOCKET="$root/run/dasobjectstore/dasobjectstored.sock" TEST_PLUGIN="$plugin" TEST_IDENTITY="$root/var/lib/dasobjectstore/appliance-identity.json" PATH="$bin:$PATH" "$helper" --test-root "$root" "$1"; }
 deny() { run "$1" >/dev/null 2>&1 && exit 1 || true; }
 
 run pre-start
@@ -79,4 +103,29 @@ deny publish-socket
 touch "$state/live"; run publish-socket
 rm "$state/live"; run retire-socket
 [[ ! -e "$root/run/dasobjectstore/dasobjectstored.sock" ]]
+
+python3 - "$plugin" <<'PY'
+import socket, sys
+s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.close()
+PY
+# A live control socket cannot qualify the distinct plug-in socket.
+touch "$state/live"; deny publish-plugin-socket
+touch "$state/plugin-live"
+for marker in plugin-public-mode plugin-wrong-owner plugin-wrong-group plugin-hardlink; do
+  touch "$state/$marker"
+  deny publish-plugin-socket
+  [[ ! -e "$state/plugin-shared" && ! -e "$state/plugin-ready-mode" ]]
+  rm "$state/$marker"
+done
+mv "$plugin" "$work/plugin.sock"
+ln -s "$work/plugin.sock" "$plugin"
+deny publish-plugin-socket
+unlink "$plugin"
+touch "$plugin"
+deny publish-plugin-socket
+unlink "$plugin"
+mv "$work/plugin.sock" "$plugin"
+run publish-plugin-socket
+[[ -e "$state/plugin-shared" && -e "$state/plugin-ready-mode" ]]
+run publish-plugin-socket
 echo 'DASObjectStore Monas package access boundary: pass'

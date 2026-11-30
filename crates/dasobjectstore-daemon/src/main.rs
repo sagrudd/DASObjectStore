@@ -212,7 +212,7 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
-    verify_managed_storage_resources()?;
+    let verified_storage_manifest = verify_managed_storage_resources()?;
 
     // Before composing any normal or custody component, validate the canonical
     // daemon-owned lifecycle marker. An enabled config writes/validates it;
@@ -317,6 +317,13 @@ fn run() -> Result<(), String> {
             logical_identity_backfill.placements,
             logical_identity_backfill.needs_review
         );
+    }
+    if let Some(manifest) = verified_storage_manifest {
+        storage_bootstrap::register_verified_bootstrap_disks(
+            &manifest,
+            &live_sqlite_path,
+            &startup_timestamp,
+        )?;
     }
     let ingest_capacity_recovery =
         dasobjectstore_metadata::reconcile_abandoned_ingest_disk_capacity_claims_at_startup(
@@ -438,22 +445,21 @@ fn run() -> Result<(), String> {
     server.serve_forever().map_err(|err| err.to_string())
 }
 
-fn verify_managed_storage_resources() -> Result<(), String> {
+fn verify_managed_storage_resources() -> Result<Option<PathBuf>, String> {
+    const PACKAGED_VERIFIER: &str = "/usr/libexec/dasobjectstore/verify-managed-storage-mounts";
     let manifest = env::var_os("DASOBJECTSTORE_MANAGED_STORAGE_MANIFEST")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/etc/dasobjectstore/managed-storage.v1.json"));
     let helper = env::var_os("DASOBJECTSTORE_STORAGE_VERIFIER")
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from("/usr/libexec/dasobjectstore/verify-managed-storage-mounts")
-        });
+        .unwrap_or_else(|| PathBuf::from(PACKAGED_VERIFIER));
     let output = std::process::Command::new(&helper)
         .arg("--manifest")
         .arg(&manifest)
         .output()
         .map_err(|error| format!("managed storage verifier could not start: {error}"))?;
     if output.status.success() {
-        return Ok(());
+        return Ok((helper == Path::new(PACKAGED_VERIFIER)).then_some(manifest));
     }
     let error = String::from_utf8_lossy(&output.stderr).trim().to_string();
     Err(if error.is_empty() {
