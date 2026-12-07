@@ -22,6 +22,13 @@ The profile is intentionally single-node and single-volume. It is suitable for
 S3-compatible adapter and contract validation, not for appliance throughput,
 SMART, repair, or redundancy claims.
 
+.. important::
+
+   The local image build is held for DASObjectStore 0.188.14. The recipe below
+   requires the older Prosopikon 0.45.1 manifest entry. The current workspace
+   selects 0.47.0. See the profile README at ``deploy/local-docker/README.md``
+   for the builder and fixture checks required before using these commands.
+
 Prerequisites
 -------------
 
