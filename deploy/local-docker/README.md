@@ -1,5 +1,18 @@
 # Local Docker DASObjectStore profile
 
+**Current source build held (0.188.14).** The commands below describe the
+older local-Docker profile. Its Rust 1.90 builder requires the exact
+Prosopikon 0.45.1 manifest entry before substituting a sibling checkout.
+The current workspace selects 0.47.0, so the Dockerfile stops at that check.
+Before using this recipe on current source, align the builder, dependency
+selection and package-assets fixture with the reviewed lock and qualify the
+image build. Keep the dependency check in place.
+
+Rust 1.94.0 has been checked for the ordinary `dasobjectstore-platform`
+library. The RPM scripts invoked by `make rpm` and `make remote-rpm` call
+Cargo without an explicit toolchain. Qualifying their effective compiler and
+locked package targets is a separate prerequisite for a workspace-wide pin.
+
 This profile is the canonical macOS development deployment for exercising the
 DASObjectStore S3 adapter with persistent state on an attached volume. It keeps
 the storage authority boundary intact:
