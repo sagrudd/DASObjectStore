@@ -2,6 +2,15 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+source "$repo_root/packaging/clang-development.sh"
+if ! LIBCLANG_PATH="$(das_clang_development_library)"; then
+  cat >&2 <<ERROR
+Native DASObjectStore package builds require clang and libclang.
+On AlmaLinux/RHEL: sudo dnf install cargo rust clang clang-devel
+ERROR
+  exit 1
+fi
+export LIBCLANG_PATH
 source "$repo_root/packaging/package-provenance.sh"; das_package_provenance_init "$repo_root"
 source "$repo_root/packaging/pinned-mnemosyne-package-sources.sh"; das_package_configure_pinned_mnemosyne_sources "$repo_root"
 source "$repo_root/packaging/cargo-target-dir.sh"
@@ -21,13 +30,6 @@ ERROR
   exit 1
 fi
 
-if ! command -v clang >/dev/null 2>&1 || ! ldconfig -p 2>/dev/null | grep -Eq 'libclang(-[0-9]+)?\.so'; then
-  cat >&2 <<ERROR
-Native DASObjectStore package builds require clang and libclang.
-On AlmaLinux/RHEL: sudo dnf install cargo rust clang clang-devel
-ERROR
-  exit 1
-fi
 
 packaging_debian="$repo_root/packaging/debian"
 packaging_linux="$repo_root/packaging/linux"
