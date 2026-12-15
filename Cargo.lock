@@ -3101,8 +3101,8 @@ dependencies = [
 
 [[package]]
 name = "prosopikon-core"
-version = "0.47.0"
-source = "git+https://github.com/sagrudd/prosopikon.git?rev=f522d685b4577c26747755318b7674f65560e941#f522d685b4577c26747755318b7674f65560e941"
+version = "0.47.2"
+source = "git+https://github.com/sagrudd/prosopikon.git?rev=b6411e059e2c59dc4da1eee33dd107dd59d09f22#b6411e059e2c59dc4da1eee33dd107dd59d09f22"
 dependencies = [
  "argon2",
  "async-trait",
@@ -3145,7 +3145,7 @@ dependencies = [
 [[package]]
 name = "prosopikon-yew"
 version = "0.4.0"
-source = "git+https://github.com/sagrudd/prosopikon.git?rev=f522d685b4577c26747755318b7674f65560e941#f522d685b4577c26747755318b7674f65560e941"
+source = "git+https://github.com/sagrudd/prosopikon.git?rev=b6411e059e2c59dc4da1eee33dd107dd59d09f22#b6411e059e2c59dc4da1eee33dd107dd59d09f22"
 dependencies = [
  "prosopikon-core",
  "web-sys",
@@ -3592,9 +3592,9 @@ dependencies = [
 
 [[package]]
 name = "rustix"
-version = "1.1.5"
+version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "891efababe418670775f199f0d233d84843c227a0949a883ce15b37c78d6629d"
+checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
 dependencies = [
  "bitflags 2.13.2",
  "errno",
