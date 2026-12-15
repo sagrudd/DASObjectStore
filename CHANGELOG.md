@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.188.15
+
+- Use Prosopikon Core 0.47.2 and Yew 0.4.0 from the same Git revision and update the Linux Rustix dependency to 1.1.6.
+
 ## 0.188.14
 
 - Publish the live DAS HTTP plug-in socket to the existing Monas service group so the admitted DAS product route can open.
