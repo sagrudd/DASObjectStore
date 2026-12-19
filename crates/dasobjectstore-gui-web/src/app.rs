@@ -579,6 +579,7 @@ fn authenticated_workspace(props: &AuthenticatedWorkspaceProps) -> Html {
                 WorkspacePage::RemoteUpload => match (*remote_upload_target).clone() {
                     Some(target_store_id) => html! {
                         <RemoteUploadPage
+                            key={target_store_id.clone()}
                             api_base_path={props.api_base_path.clone()}
                             target_store_id={target_store_id}
                         />

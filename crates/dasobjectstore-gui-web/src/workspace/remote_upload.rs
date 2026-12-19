@@ -1,3 +1,5 @@
+#[cfg(all(test, not(target_arch = "wasm32")))]
+use super::RemoteUploadObjectStoreResponse;
 #[cfg(target_arch = "wasm32")]
 use super::*;
 
@@ -7,7 +9,6 @@ pub fn remote_upload_page(props: &RemoteUploadPageProps) -> Html {
     let api_path =
         super::remote_upload_workspace_api_path(&props.api_base_path, &props.target_store_id);
     let remote_upload_state = use_state(|| ApiLoadState::<RemoteUploadWorkspaceResponse>::Loading);
-    let selected_store = use_state(|| props.target_store_id.clone());
     let selected_files = use_state(Vec::<RemoteUploadSelectedFile>::new);
 
     {
@@ -41,7 +42,7 @@ pub fn remote_upload_page(props: &RemoteUploadPageProps) -> Html {
                 title="Remote Upload"
                 summary="Browser-approved ObjectStore selection for paired remote upload agents."
             />
-            { render_remote_upload_state(&remote_upload_state, selected_store, selected_files) }
+            { render_remote_upload_state(&remote_upload_state, &props.target_store_id, selected_files) }
         </section>
     }
 }
@@ -49,7 +50,7 @@ pub fn remote_upload_page(props: &RemoteUploadPageProps) -> Html {
 #[cfg(target_arch = "wasm32")]
 pub(super) fn render_remote_upload_state(
     state: &ApiLoadState<RemoteUploadWorkspaceResponse>,
-    selected_store: UseStateHandle<String>,
+    target_store_id: &str,
     selected_files: UseStateHandle<Vec<RemoteUploadSelectedFile>>,
 ) -> Html {
     match state {
@@ -59,7 +60,7 @@ pub(super) fn render_remote_upload_state(
             "The Web console is requesting accessible ObjectStores and writer readiness.",
         ),
         ApiLoadState::Success(view) | ApiLoadState::StaleData { value: view, .. } => {
-            render_remote_upload_workspace(view, selected_store, selected_files)
+            render_remote_upload_workspace(view, target_store_id, selected_files)
         }
         ApiLoadState::Empty(message) => {
             render_remote_upload_state_message("Inventory", "No remote uploads available", message)
@@ -80,7 +81,7 @@ pub(super) fn render_remote_upload_state(
 #[cfg(target_arch = "wasm32")]
 pub(super) fn render_remote_upload_workspace(
     view: &RemoteUploadWorkspaceResponse,
-    selected_store: UseStateHandle<String>,
+    target_store_id: &str,
     selected_files: UseStateHandle<Vec<RemoteUploadSelectedFile>>,
 ) -> Html {
     let ready_count = view
@@ -88,17 +89,15 @@ pub(super) fn render_remote_upload_workspace(
         .iter()
         .filter(|store| store.upload_allowed)
         .count();
-    let target_name = view
-        .stores
-        .iter()
-        .find(|store| store.upload_allowed)
-        .map(|store| store.display_name.as_str())
-        .unwrap_or("No writable ObjectStore selected");
+    let selected_target = selected_writable_store(&view.stores, target_store_id);
+    let heading = selected_target
+        .map(|store| format!("Upload to {}", store.display_name))
+        .unwrap_or_else(|| "No writable ObjectStore selected".to_string());
     html! {
         <div class="dos-store-grid">
             <section class="dos-card dos-wide-card" data-state="ready">
                 <span class="dos-card-label">{ "Current session" }</span>
-                <h2>{ format!("Upload to {target_name}") }</h2>
+                <h2>{ heading }</h2>
                 <p>{ format!("{} store(s) are ready for upload by {}. Upload execution remains delegated to the paired dasobjectstore-remote process.", ready_count, view.actor.username) }</p>
                 <div class="dos-card-row">
                     <span class="dos-status-pill">{ if view.actor.sudo_administrator { "administrator" } else { "standard user" } }</span>
@@ -107,26 +106,26 @@ pub(super) fn render_remote_upload_workspace(
             </section>
             { for view.warnings.iter().map(render_remote_upload_warning) }
             { for view.stores.iter().map(render_remote_upload_store_card) }
-            { render_remote_upload_selection_panel(view, selected_store, selected_files) }
+            { render_remote_upload_selection_panel(view, selected_target, selected_files) }
         </div>
     }
+}
+
+fn selected_writable_store<'a>(
+    stores: &'a [RemoteUploadObjectStoreResponse],
+    requested_id: &str,
+) -> Option<&'a RemoteUploadObjectStoreResponse> {
+    stores
+        .iter()
+        .find(|store| store.upload_allowed && store.store_id == requested_id)
 }
 
 #[cfg(target_arch = "wasm32")]
 pub(super) fn render_remote_upload_selection_panel(
     view: &RemoteUploadWorkspaceResponse,
-    selected_store: UseStateHandle<String>,
+    selected_target: Option<&RemoteUploadObjectStoreResponse>,
     selected_files: UseStateHandle<Vec<RemoteUploadSelectedFile>>,
 ) -> Html {
-    let ready_stores = view
-        .stores
-        .iter()
-        .filter(|store| store.upload_allowed)
-        .collect::<Vec<_>>();
-    let selected_target = ready_stores
-        .iter()
-        .find(|store| store.store_id == *selected_store)
-        .copied();
     let summary = RemoteUploadSelectionSummary::from_files(&selected_files);
     let ready_for_handoff = selected_target.is_some() && summary.file_count > 0;
     let on_file_input = {
@@ -335,5 +334,39 @@ pub(super) fn render_remote_upload_state_message(label: &str, title: &str, messa
             <h2>{ title.to_string() }</h2>
             <p>{ message.to_string() }</p>
         </section>
+    }
+}
+
+#[cfg(test)]
+mod target_selection_tests {
+    use super::*;
+
+    fn fixture(id: &str, upload_allowed: bool) -> RemoteUploadObjectStoreResponse {
+        serde_json::from_value(serde_json::json!({
+            "store_id": id, "display_name": "Same display name",
+            "bucket": "synthetic", "store_class": "fixture", "object_type": "fixture",
+            "capacity": {"used_tib":"0","free_tib":"1","total_tib":"1","used_percent_basis_points":0},
+            "writer_group": null, "writer_policy_state":"fixture", "public":false,
+            "endpoint_export_mode":"fixture", "upload_allowed":upload_allowed,
+            "upload_state":"fixture", "upload_message":"fixture", "warnings":[]
+        }))
+        .expect("valid synthetic store fixture")
+    }
+
+    #[test]
+    fn selects_exact_writable_id_not_first_writable_or_duplicate_display_name() {
+        let stores = [fixture("first", true), fixture("second", true)];
+        assert_eq!(
+            selected_writable_store(&stores, "second").map(|store| store.store_id.as_str()),
+            Some("second")
+        );
+    }
+
+    #[test]
+    fn absent_or_denied_target_never_falls_back_to_a_different_writer() {
+        let stores = [fixture("other", true), fixture("denied", false)];
+        for id in ["missing", "denied", ""] {
+            assert!(selected_writable_store(&stores, id).is_none());
+        }
     }
 }
