@@ -339,7 +339,10 @@ All text and ``--json`` output is secret-free. Temporary credentials and
 renewal material remain only in private local configuration. The password is
 never stored, sent to the S3 service, or included in process arguments.
 
-Inspect a configured association without disclosing credentials:
+Inspect a configured association without disclosing credentials. This status
+check can verify the profile against the configured endpoint and migrate
+legacy local state. For a local diagnostic without contacting the endpoint or
+committing changes, use ``config doctor --json``.
 
 .. code-block:: console
 
@@ -810,9 +813,11 @@ For folders, ``dasobjectstore-remote`` uses ``aws s3 sync``. For files, it uses
 
 Dry-run validates the selected route and renders the reviewed AWS command, but
 does not invoke a configured credential helper, contact S3, submit a daemon
-job, or transfer data. Paired ObjectStore grants and session validity remain
-validated before the plan is shown; repair an expired or missing paired session
-before relying on a rendered plan.
+job, transfer data, or migrate local configuration. If legacy state has no
+committed generation, inspect it with ``config repair --dry-run --json`` and
+review the proposed repair before applying it. Paired ObjectStore grants and
+session validity remain validated before the plan is shown; repair an expired
+or missing paired session before relying on a rendered plan.
 
 When the local agent is running on the DAS appliance, or on a host where the
 source path is readable by ``dasobjectstored``, submit the upload through the

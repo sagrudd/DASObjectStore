@@ -223,6 +223,44 @@ fn upload_dry_run_does_not_invoke_credential_helper() {
 }
 
 #[test]
+fn upload_dry_run_does_not_migrate_legacy_configuration() {
+    let root = temp_source_root("upload-dry-run-legacy");
+    std::fs::create_dir(&root).expect("create scratch");
+    let path = root.join("remote.json");
+    let source = root.join("synthetic.txt");
+    let mut config = super::empty_config();
+    config.endpoint_url = "https://inert.invalid".to_string();
+    config.credential_helper = Some("must-not-run".to_string());
+    let legacy = serde_json::to_vec(&config).expect("fixture JSON");
+    std::fs::write(&path, &legacy).expect("write uncommitted legacy configuration");
+    std::fs::write(&source, b"synthetic").expect("write source");
+    let cli = RemoteCli::try_parse_from([
+        "dasobjectstore-remote",
+        "--config",
+        path.to_str().expect("utf8 path"),
+        "upload",
+        "synthetic-store",
+        "--source",
+        source.to_str().expect("utf8 source"),
+        "--dry-run",
+    ])
+    .expect("cli parses");
+    let mut output = Vec::new();
+
+    let result = run(&cli, &mut output);
+    let legacy_after = std::fs::read(&path).expect("read legacy configuration");
+    let entries = std::fs::read_dir(&root).expect("inspect scratch").count();
+    std::fs::remove_dir_all(root).expect("cleanup scratch");
+
+    assert_eq!(legacy_after, legacy);
+    assert_eq!(entries, 2, "no state pointer, generation, archive or lock");
+    assert!(output.is_empty());
+    let error = result.expect_err("uncommitted state must not produce an upload plan");
+    assert!(error.to_string().contains("configuration_migration_required"));
+    assert!(error.to_string().contains("config repair --dry-run --json"));
+}
+
+#[test]
 fn unpaired_daemon_route_keeps_logical_store_and_reviewed_bucket_distinct() {
     let mut config = paired_config();
     config.paired_appliances.clear();

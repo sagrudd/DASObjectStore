@@ -18,6 +18,20 @@ pub fn default_config_path() -> Result<PathBuf, RemoteConfigError> {
 }
 
 pub fn read_optional_config(path: &Path) -> Result<Option<RemoteConfig>, RemoteConfigError> {
+    read_optional_config_inner(path, true)
+}
+
+/// Select only committed state; never migrate, archive, or open a loose legacy file.
+pub(crate) fn read_optional_config_read_only(
+    path: &Path,
+) -> Result<Option<RemoteConfig>, RemoteConfigError> {
+    read_optional_config_inner(path, false)
+}
+
+fn read_optional_config_inner(
+    path: &Path,
+    migrate_legacy: bool,
+) -> Result<Option<RemoteConfig>, RemoteConfigError> {
     let parent = path.parent().ok_or_else(|| {
         RemoteConfigError::Invalid("remote configuration path has no parent".to_string())
     })?;
@@ -55,6 +69,17 @@ pub fn read_optional_config(path: &Path) -> Result<Option<RemoteConfig>, RemoteC
             })?)?;
         config.validate_session_integrity()?;
         return Ok(Some(config));
+    }
+    if !migrate_legacy {
+        return match fs::symlink_metadata(path) {
+            Ok(_) => Err(RemoteConfigError::Integrity {
+                code: "configuration_migration_required",
+                message: "remote configuration has no committed generation".to_string(),
+                remediation: "dasobjectstore-remote config repair --dry-run --json".to_string(),
+            }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        };
     }
     match fs::read_to_string(path) {
         Ok(raw) => {

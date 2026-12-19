@@ -1,11 +1,18 @@
 use super::*;
+use crate::config::read_optional_config_read_only;
 
 pub(super) fn run_upload(
     cli: &RemoteCli,
     args: &UploadArgs,
     writer: &mut impl Write,
 ) -> Result<(), RemoteRunError> {
-    let config = resolved_valid_config(cli)?;
+    let config = if args.dry_run() {
+        let config = resolved_config_with(cli, read_optional_config_read_only)?;
+        config.validate_for_command()?;
+        config
+    } else {
+        resolved_valid_config(cli)?
+    };
     let route = resolve_upload_route(&config, args.store(), args.bucket())?;
     let plan = plan_upload_with_credentials(
         &config,
@@ -506,8 +513,15 @@ pub(super) fn resolved_valid_config(cli: &RemoteCli) -> Result<RemoteConfig, Rem
 }
 
 pub(super) fn resolved_config(cli: &RemoteCli) -> Result<RemoteConfig, RemoteRunError> {
+    resolved_config_with(cli, read_optional_config)
+}
+
+fn resolved_config_with(
+    cli: &RemoteCli,
+    reader: impl FnOnce(&Path) -> Result<Option<RemoteConfig>, RemoteConfigError>,
+) -> Result<RemoteConfig, RemoteRunError> {
     let path = config_path(cli)?;
-    let base = read_optional_config(&path)?.unwrap_or_else(empty_config);
+    let base = reader(&path)?.unwrap_or_else(empty_config);
     Ok(base.merged_with(RemoteConfigOverrides {
         endpoint_url: cli.endpoint_url(),
         region: cli.region(),
