@@ -1,7 +1,7 @@
-#[cfg(all(test, not(target_arch = "wasm32")))]
-use super::RemoteUploadObjectStoreResponse;
 #[cfg(target_arch = "wasm32")]
 use super::*;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+use crate::api::RemoteUploadObjectStoreResponse;
 
 #[cfg(target_arch = "wasm32")]
 #[function_component(RemoteUploadPage)]
