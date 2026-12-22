@@ -317,11 +317,11 @@ fn registry_from_prosopikon(registry: ProsopikonAuthRegistry) -> AuthRegistry {
 fn authenticated_user_from_prosopikon(user: ProsopikonAuthenticatedUser) -> AuthenticatedUser {
     AuthenticatedUser {
         username: user.username,
-        created_at_unix_seconds: user.created_at_utc.timestamp(),
+        created_at_unix_seconds: user.created_at_utc.unix_parts().0,
         password_hash: user.password_hash,
         registered_at_unix_seconds: user
             .registered_at_utc
-            .map(|timestamp| timestamp.timestamp()),
+            .map(|timestamp| timestamp.unix_parts().0),
         registration_tokens: user
             .registration_tokens
             .into_iter()
@@ -340,9 +340,9 @@ fn registration_token_from_prosopikon(
 ) -> RegistrationTokenRecord {
     RegistrationTokenRecord {
         token_hash: token.token_hash,
-        issued_at_unix_seconds: token.issued_at_utc.timestamp(),
-        expires_at_unix_seconds: token.expires_at_utc.timestamp(),
-        used_at_unix_seconds: token.used_at_utc.map(|timestamp| timestamp.timestamp()),
+        issued_at_unix_seconds: token.issued_at_utc.unix_parts().0,
+        expires_at_unix_seconds: token.expires_at_utc.unix_parts().0,
+        used_at_unix_seconds: token.used_at_utc.map(|timestamp| timestamp.unix_parts().0),
     }
 }
 
@@ -359,10 +359,10 @@ fn user_summary_from_prosopikon(user: ProsopikonUserSummary) -> UserSummary {
     UserSummary {
         username: user.username,
         registered: user.registered,
-        created_at_unix_seconds: user.created_at_utc.timestamp(),
+        created_at_unix_seconds: user.created_at_utc.unix_parts().0,
         registered_at_unix_seconds: user
             .registered_at_utc
-            .map(|timestamp| timestamp.timestamp()),
+            .map(|timestamp| timestamp.unix_parts().0),
         active_session_count: user.active_session_count,
     }
 }
