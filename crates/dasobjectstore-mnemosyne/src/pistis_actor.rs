@@ -80,9 +80,9 @@ pub fn accept_preverified_pistis_actor(
         return Err(PistisActorError::SessionPrincipalMismatch);
     }
     let session = &actor.actor.session;
-    if session.issued_at_utc.timestamp() > accepted_at_unix_seconds
-        || session.verified_at_utc.timestamp() > accepted_at_unix_seconds
-        || session.expires_at_utc.timestamp() <= accepted_at_unix_seconds
+    if session.issued_at_utc.unix_parts().0 > accepted_at_unix_seconds
+        || session.verified_at_utc.unix_parts().0 > accepted_at_unix_seconds
+        || session.expires_at_utc.unix_parts().0 <= accepted_at_unix_seconds
     {
         return Err(PistisActorError::SessionNotCurrent);
     }
@@ -96,8 +96,8 @@ pub fn accept_preverified_pistis_actor(
         subject_id: actor.actor.principal.principal_id.to_string(),
         session_id: session.session_id.to_string(),
         roles: mapped_roles(actor),
-        issued_at_unix_seconds: session.verified_at_utc.timestamp(),
-        expires_at_unix_seconds: session.expires_at_utc.timestamp(),
+        issued_at_unix_seconds: session.verified_at_utc.unix_parts().0,
+        expires_at_unix_seconds: session.expires_at_utc.unix_parts().0,
         correlation_id: bindings.correlation_id.clone(),
         csrf_binding_sha256: bindings.csrf_binding_sha256.clone(),
     };
@@ -182,7 +182,7 @@ impl HostAuthenticationContextVerifier for BoundActorVerifier<'_> {
         let session = &self.actor.actor.session;
         if context.session_id != session.session_id.to_string()
             || context.subject_id != self.actor.actor.principal.principal_id.to_string()
-            || context.expires_at_unix_seconds != session.expires_at_utc.timestamp()
+            || context.expires_at_unix_seconds != session.expires_at_utc.unix_parts().0
         {
             return Err("derived context does not match preverified actor".to_owned());
         }
@@ -315,7 +315,7 @@ mod tests {
                 &actor,
                 &bindings(),
                 boundary(&actor),
-                actor.actor.session.expires_at_utc.timestamp()
+                actor.actor.session.expires_at_utc.unix_parts().0
             ),
             Err(PistisActorError::SessionNotCurrent)
         ));
