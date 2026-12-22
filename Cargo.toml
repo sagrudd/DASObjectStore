@@ -53,11 +53,11 @@ getrandom_03 = { package = "getrandom", version = "0.3.4", features = ["wasm_js"
 js-sys = "0.3.83"
 plist = "1"
 p256 = { version = "=0.14.0", features = ["ecdsa"] }
-proxenos = { version = "=0.70.10-pre.2", git = "https://github.com/sagrudd/proxenos.git", rev = "9f760d7f48b04a0ca24aedd0ae8616313e7801c9" }
+proxenos = { version = "=0.70.10-pre.2", git = "https://github.com/sagrudd/proxenos.git", rev = "4c5e2c227521bf8418bb5a5c314dfa4f3800b1e1" }
 coset = "0.3.8"
 pistis-canonical = { git = "https://github.com/sagrudd/pistis.git", rev = "8e5a0ba74eeb1eed5a4091f921e7d719049e7a72", version = "=0.1.1" }
-prosopikon-core = { version = "=0.47.3-pre.2", git = "https://github.com/sagrudd/prosopikon.git", rev = "04455aa641ca5fc427cbe878707edce0efc3ad7b" }
-prosopikon-yew = { version = "=0.4.0", git = "https://github.com/sagrudd/prosopikon.git", rev = "04455aa641ca5fc427cbe878707edce0efc3ad7b" }
+prosopikon-core = { version = "=0.47.3-pre.2", git = "https://github.com/sagrudd/prosopikon.git", rev = "4fd6f05b05742b1c301ff7861a470a269a9c0a9c" }
+prosopikon-yew = { version = "=0.4.0", git = "https://github.com/sagrudd/prosopikon.git", rev = "4fd6f05b05742b1c301ff7861a470a269a9c0a9c" }
 rcgen = "0.14.8"
 rand_core = { version = "0.6.4", features = ["getrandom"] }
 ratatui = "0.30.2"
