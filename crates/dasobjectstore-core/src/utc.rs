@@ -5,6 +5,9 @@
 //! seconds because the persistent telemetry and job metadata formats use that
 //! precision.
 
+#[doc(hidden)]
+pub mod timestamp_compat;
+
 const SECONDS_PER_DAY: i64 = 86_400;
 
 /// Parses a UTC timestamp into whole seconds from the Unix epoch.

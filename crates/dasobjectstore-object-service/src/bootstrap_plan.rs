@@ -2,8 +2,8 @@
 
 mod strict_json;
 
+use crate::timestamp::CustodyTimestamp;
 use crate::CustodyStoreDefinitionV1;
-use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -278,7 +278,7 @@ pub fn plan_bootstrap(manifest: &[u8], observation: &[u8]) -> Result<BootstrapPl
     if observed < issued
         || observed >= expires
         || m.maximum_runtime_seconds == 0
-        || m.maximum_runtime_seconds > (expires - observed).num_seconds() as u64
+        || m.maximum_runtime_seconds > expires.whole_seconds_since(observed) as u64
     {
         return Err(PlanDenial::Time);
     }
@@ -422,7 +422,7 @@ fn validate_isolation(i: &Isolation, o: &Observation) -> Result<(), PlanDenial> 
 fn validate_stores(
     m: &Manifest,
     o: &Observation,
-    expires: DateTime<Utc>,
+    expires: CustodyTimestamp,
 ) -> Result<usize, PlanDenial> {
     let mut purposes = BTreeSet::new();
     let mut stores = BTreeSet::new();
@@ -556,11 +556,9 @@ fn validate_evidence(m: &Manifest, o: &Observation) -> Result<(), PlanDenial> {
     Ok(())
 }
 
-fn timestamp(value: &str) -> Result<DateTime<Utc>, PlanDenial> {
-    let parsed = DateTime::parse_from_rfc3339(value)
-        .map_err(|_| PlanDenial::Time)?
-        .with_timezone(&Utc);
-    if parsed.to_rfc3339_opts(SecondsFormat::Secs, true) != value {
+fn timestamp(value: &str) -> Result<CustodyTimestamp, PlanDenial> {
+    let (parsed, _) = CustodyTimestamp::parse(value).map_err(|_| PlanDenial::Time)?;
+    if parsed.utc_seconds_text() != value {
         return Err(PlanDenial::Time);
     }
     Ok(parsed)

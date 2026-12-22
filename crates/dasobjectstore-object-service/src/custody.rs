@@ -18,7 +18,7 @@ pub use bounded_read::{
     verify_custody_readback_existing, BoundedCustodyObjectReader, CustodyReadDeadline,
     CustodyReadError, CustodyReadLimits, VerifiedCustodyRead,
 };
-use chrono::{DateTime, SecondsFormat, Utc};
+use crate::timestamp::CustodyTimestamp;
 use dasobjectstore_core::ids::StoreId;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -2131,14 +2131,12 @@ fn canonical_json(value: &impl Serialize) -> Result<String, ObjectServiceError> 
 }
 
 fn canonical_timestamp(field: &str, value: &str) -> Result<String, ObjectServiceError> {
-    let parsed = DateTime::parse_from_rfc3339(value)
+    let (parsed, offset_seconds) = CustodyTimestamp::parse(value)
         .map_err(|error| invalid(format!("{field} must be an RFC3339 UTC timestamp: {error}")))?;
-    if parsed.offset().local_minus_utc() != 0 {
+    if offset_seconds != 0 {
         return Err(invalid(format!("{field} must use a UTC Z offset")));
     }
-    let canonical = parsed
-        .with_timezone(&Utc)
-        .to_rfc3339_opts(SecondsFormat::Secs, true);
+    let canonical = parsed.utc_seconds_text();
     if value != canonical {
         return Err(invalid(format!(
             "{field} must be canonical RFC3339 UTC seconds"

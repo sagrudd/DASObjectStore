@@ -10,7 +10,7 @@ use crate::custody::{
     custody_store_definition_sha256, CustodyStoreDefinitionV1, R237_BOOTSTRAP_STORE_ID,
 };
 use crate::provider::ObjectServiceError;
-use chrono::{DateTime, SecondsFormat, Utc};
+use crate::timestamp::CustodyTimestamp;
 use dasobjectstore_core::ids::StoreId;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -756,10 +756,9 @@ fn append_lock_path(catalog_path: &Path) -> Result<PathBuf, ObjectServiceError> 
 }
 
 fn canonical_timestamp(field: &str, value: &str) -> Result<String, ObjectServiceError> {
-    let parsed = DateTime::parse_from_rfc3339(value)
-        .map_err(|error| invalid(&format!("{field} must be RFC3339 UTC: {error}")))?
-        .with_timezone(&Utc);
-    let canonical = parsed.to_rfc3339_opts(SecondsFormat::Secs, true);
+    let (parsed, _) = CustodyTimestamp::parse(value)
+        .map_err(|error| invalid(&format!("{field} must be RFC3339 UTC: {error}")))?;
+    let canonical = parsed.utc_seconds_text();
     if canonical != value {
         return Err(invalid(&format!(
             "{field} must be canonical UTC seconds precision ({canonical})"
@@ -847,6 +846,24 @@ mod tests {
     const CREATED_AT: &str = "2026-09-05T12:00:00Z";
     const LEDGER_CONFIGURATION_SHA256: &str =
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    #[test]
+    fn timestamp_validation_preserves_canonical_spelling_and_diagnostics() {
+        use super::{canonical_timestamp, invalid};
+
+        let leap = "2016-12-31T23:59:60Z";
+        assert_eq!(canonical_timestamp("created", leap), Ok(leap.to_owned()));
+        assert_eq!(
+            canonical_timestamp("created", "9999-12-31T23:59:59-00:01"),
+            Err(invalid(
+                "created must be canonical UTC seconds precision (+10000-01-01T00:00:59Z)"
+            )),
+        );
+        assert_eq!(
+            canonical_timestamp("created", "1900-02-29T00:00:00Z"),
+            Err(invalid("created must be RFC3339 UTC: input is out of range")),
+        );
+    }
 
     fn temporary_catalog_path(test_name: &str) -> PathBuf {
         let nonce = SystemTime::now()

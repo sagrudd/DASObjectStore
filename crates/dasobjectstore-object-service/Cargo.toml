@@ -9,7 +9,6 @@ repository.workspace = true
 path = "src/lib.rs"
 
 [dependencies]
-chrono.workspace = true
 base64.workspace = true
 dasobjectstore-core.workspace = true
 ed25519-dalek.workspace = true

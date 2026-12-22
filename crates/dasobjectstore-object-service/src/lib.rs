@@ -16,6 +16,7 @@ pub mod provisioning;
 pub mod registry;
 pub mod remote_upload;
 pub mod subobject;
+mod timestamp;
 
 pub use compose::{render_compose, ComposeServiceConfig};
 pub use credentials::{

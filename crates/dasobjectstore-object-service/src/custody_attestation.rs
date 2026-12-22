@@ -11,8 +11,8 @@
 //! paths. This source code does not activate it or distribute a signing key.
 
 use crate::provider::ObjectServiceError;
+use crate::timestamp::CustodyTimestamp;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use chrono::{DateTime, SecondsFormat, Utc};
 use ed25519_dalek::{Signature, VerifyingKey};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -869,8 +869,7 @@ fn complete_started_request(
     // committed terminal timestamp is canonical and monotonically no earlier
     // than its already durable pre-read start, while the caller retains the
     // original validation error where appropriate.
-    let terminal_at_utc =
-        std::cmp::max(supplied_terminal_time, started).to_rfc3339_opts(SecondsFormat::Secs, true);
+    let terminal_at_utc = std::cmp::max(supplied_terminal_time, started).utc_seconds_text();
     let changed = transaction
         .execute(
             "UPDATE first_attempts SET raw_jcs=?2,raw_sha256=?3,attestation_id=?4,result=?5,detail=?6,attempted_at_utc=?7 \
@@ -1040,21 +1039,19 @@ fn sha256(field: &str, value: &str) -> Result<(), ObjectServiceError> {
     }
 }
 
-fn timestamp(field: &str, value: &str) -> Result<DateTime<Utc>, ObjectServiceError> {
-    let parsed = DateTime::parse_from_rfc3339(value)
+fn timestamp(field: &str, value: &str) -> Result<CustodyTimestamp, ObjectServiceError> {
+    let (parsed, offset_seconds) = CustodyTimestamp::parse(value)
         .map_err(|error| invalid(format!("{field} must be RFC3339 UTC: {error}")))?;
-    if parsed.offset().local_minus_utc() != 0 {
+    if offset_seconds != 0 {
         return Err(invalid(format!("{field} must use a UTC Z offset")));
     }
-    let canonical = parsed
-        .with_timezone(&Utc)
-        .to_rfc3339_opts(SecondsFormat::Secs, true);
+    let canonical = parsed.utc_seconds_text();
     if canonical != value {
         return Err(invalid(format!(
             "{field} must use canonical RFC3339 UTC seconds"
         )));
     }
-    Ok(parsed.with_timezone(&Utc))
+    Ok(parsed)
 }
 
 fn uuid(field: &str, value: &str) -> Result<(), ObjectServiceError> {

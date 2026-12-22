@@ -43,6 +43,26 @@ fn result_is_deterministic_redacted_and_never_authority() {
 }
 
 #[test]
+fn lease_keeps_legacy_cross_midnight_leap_boundary() {
+    let (mut m, mut o) = fixture();
+    m["issued_at_utc"] = json!("2026-09-07T23:59:58Z");
+    o["observed_at_utc"] = json!("2026-09-07T23:59:60Z");
+    m["expires_at_utc"] = json!("2026-09-08T00:00:00Z");
+    m["maximum_runtime_seconds"] = json!(1);
+    assert_eq!(check(&m, &o), Err(PlanDenial::Time));
+
+    m["expires_at_utc"] = json!("2026-09-08T00:00:01Z");
+    let plan = check(&m, &o).expect("exactly one legacy whole second is available");
+    assert!(!plan.execution_authorized);
+    m["maximum_runtime_seconds"] = json!(2);
+    assert_eq!(check(&m, &o), Err(PlanDenial::Time));
+
+    m["maximum_runtime_seconds"] = json!(1);
+    o["observed_at_utc"] = json!("2026-09-07T23:59:60.0Z");
+    assert_eq!(check(&m, &o), Err(PlanDenial::Time));
+}
+
+#[test]
 fn malformed_closed_nested_duplicate_and_oversized_inputs_deny() {
     let (m, o) = fixture();
     let (raw, observed) = bytes(&m, &o);
