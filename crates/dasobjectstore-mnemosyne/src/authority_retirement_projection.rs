@@ -9,10 +9,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use chrono::DateTime;
 use prosopikon_core::{AssignmentStatus, DasReplacementSignerDiscoveryV1, ProductGrant};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 use crate::local_authority_retirement::LegacyAuthoritySurfaceObservationV1;
@@ -418,8 +418,52 @@ fn exact_keys(value: &Value, expected: &[&str]) -> Result<(), ()> {
 
 fn timestamp(value: &Value) -> Result<i64, ()> {
     let text = value.as_str().ok_or(())?;
-    DateTime::parse_from_rfc3339(text)
-        .map(|value| value.timestamp())
+    let (date_time, suffix) = text.split_at_checked(19).ok_or(())?;
+    // Keep the legacy parser's separators; time's RFC 3339 parser accepts any byte here.
+    if !matches!(date_time.as_bytes()[10], b'T' | b't' | b' ') {
+        return Err(());
+    }
+
+    let offset = if let Some(fraction) = suffix.strip_prefix('.') {
+        let digits = fraction.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            return Err(());
+        }
+        // The old parser discarded subsecond precision when returning Unix seconds. Validate
+        // every fractional digit without imposing a new length limit or rounding the result.
+        &fraction[digits..]
+    } else {
+        suffix
+    };
+
+    let mut normalized = [0; 25];
+    normalized[..19].copy_from_slice(date_time.as_bytes());
+    // The old parser represented :60 as :59 plus leap nanoseconds and timestamp() ignored
+    // those nanoseconds. This also preserves legacy :60 inputs outside real leap minutes.
+    if &normalized[17..19] == b"60" {
+        normalized[17..19].copy_from_slice(b"59");
+    }
+
+    let end = if matches!(offset, "Z" | "z") {
+        normalized[19] = b'Z';
+        20
+    } else if let Some(magnitude) = offset.strip_prefix('−') {
+        if magnitude.len() != 5 {
+            return Err(());
+        }
+        normalized[19] = b'-';
+        normalized[20..].copy_from_slice(magnitude.as_bytes());
+        25
+    } else {
+        if offset.len() != 6 {
+            return Err(());
+        }
+        normalized[19..].copy_from_slice(offset.as_bytes());
+        25
+    };
+    let normalized = std::str::from_utf8(&normalized[..end]).map_err(|_| ())?;
+    OffsetDateTime::parse(normalized, &Rfc3339)
+        .map(OffsetDateTime::unix_timestamp)
         .map_err(|_| ())
 }
 
@@ -526,6 +570,51 @@ mod tests {
         assert!(!semver("01.2.3"));
         assert!(decode_hex::<20>(&"ab".repeat(20)).is_ok());
         assert!(decode_hex::<20>(&"00".repeat(20)).is_err());
+    }
+
+    #[test]
+    fn retirement_timestamp_preserves_legacy_epoch_seconds() {
+        for (text, seconds) in [
+            ("1970-01-01T00:00:00Z", 0),
+            ("1970-01-01 00:00:00.123456789012345z", 0),
+            ("1969-12-31t23:59:59.999999999999Z", -1),
+            ("1970-01-01t00:00:00−00:01", 60),
+            ("1970-01-01t00:00:00-00:00", 0),
+            ("1970-01-01T00:00:00+23:59", -86_340),
+            ("1970-01-01T04:14:60.123+04:15", -1),
+            ("1970-01-01T00:00:60Z", 59),
+            ("2000-02-29T00:00:00Z", 951_782_400),
+            ("0000-01-01T00:00:00+23:59", -62_167_305_540),
+            ("9999-12-31T23:59:59-23:59", 253_402_387_139),
+        ] {
+            assert_eq!(timestamp(&Value::from(text)), Ok(seconds), "{text}");
+        }
+    }
+
+    #[test]
+    fn retirement_timestamp_keeps_legacy_rejection_boundary() {
+        for text in [
+            "1970-01-01X00:00:00Z",
+            "1970-01-01\t00:00:00Z",
+            "1970-01-01T00:00:00.Z",
+            "1970-01-01T00:00:00.１２Z",
+            "1970-01-01T00:00:00.1",
+            "1970-01-01T00:00:00Z ",
+            "1970-01-01T00:00:00+24:00",
+            "1970-01-01T00:00:00+00:60",
+            "1970-01-01T00:00:00-0000",
+            "1970-01-01T00:00:00−0000",
+            "1970-01-01T00:00:00＋00:00",
+            "1970-01-01T24:00:00Z",
+            "1970-01-01T00:00:61Z",
+            "1900-02-29T00:00:00Z",
+            "10000-01-01T00:00:00Z",
+            "-001-01-01T00:00:00Z",
+        ] {
+            assert_eq!(timestamp(&Value::from(text)), Err(()), "{text}");
+        }
+        assert_eq!(timestamp(&Value::Null), Err(()));
+        assert_eq!(timestamp(&Value::from(0)), Err(()));
     }
 
     #[test]

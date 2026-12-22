@@ -18,7 +18,6 @@ path = "src/bin/dasobjectstore-authority-retirement-finalize.rs"
 
 [dependencies]
 axum.workspace = true
-chrono.workspace = true
 coset.workspace = true
 dasobjectstore-core.workspace = true
 dasobjectstore-daemon.workspace = true
@@ -32,6 +31,7 @@ serde.workspace = true
 serde_json.workspace = true
 serde_jcs.workspace = true
 sha2.workspace = true
+time = { version = "=0.3.47", default-features = false, features = ["parsing"] }
 uuid.workspace = true
 
 [dev-dependencies]
