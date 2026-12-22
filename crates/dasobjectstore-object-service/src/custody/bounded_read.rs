@@ -179,7 +179,7 @@ pub fn verify_custody_readback_existing(
     let guard = Guard::capture(path)?;
     let mut connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|_| CustodyReadError::Ledger)?;
-    configure_read_connection(&connection, deadline)?;
+    configure_read_connection(&mut connection, deadline)?;
     let transaction = connection
         .transaction()
         .map_err(|_| CustodyReadError::Ledger)?;
@@ -287,7 +287,7 @@ pub fn verify_custody_readback_existing(
 }
 
 fn configure_read_connection(
-    connection: &Connection,
+    connection: &mut Connection,
     deadline: CustodyReadDeadline,
 ) -> Result<(), CustodyReadError> {
     deadline.remaining()?;

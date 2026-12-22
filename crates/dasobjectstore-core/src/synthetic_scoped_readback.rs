@@ -7,8 +7,10 @@
 //! separation explicit: this module can consume only a capability which an
 //! external Monas adapter has already verified.
 
+mod instant;
+pub use instant::SyntheticReadbackUtcInstant;
+
 use crate::{EvidenceRefV1, ObjectRefV1, ReferenceValidationError};
-use chrono::{DateTime, Duration, Utc};
 use sha2::{Digest as _, Sha256};
 use std::fmt::{self, Display};
 
@@ -19,6 +21,7 @@ pub const DAS_SYNTHETIC_READBACK_SETTLEMENT_V1_SCHEMA: &str =
     "dasobjectstore.synthetic_readback_settlement.v1";
 /// The only retention classification permitted by this fixture-only path.
 pub const SYNTHETIC_SEVEN_DAY_RETENTION_CLASS: &str = "synthetic_seven_day";
+const SEVEN_DAY_RETENTION_SECONDS: u32 = 7 * 86_400;
 
 /// A redacted capability projection for one exact object read-back.
 ///
@@ -31,11 +34,11 @@ pub struct MonasScopedReadCapabilityV1 {
     pub capability_id: String,
     pub session_id: String,
     pub object: ObjectRefV1,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: SyntheticReadbackUtcInstant,
 }
 
 impl MonasScopedReadCapabilityV1 {
-    fn validate_shape(&self, now: DateTime<Utc>) -> Result<(), SyntheticReadbackError> {
+    fn validate_shape(&self, now: SyntheticReadbackUtcInstant) -> Result<(), SyntheticReadbackError> {
         if self.schema != MONAS_SCOPED_READ_CAPABILITY_V1_SCHEMA {
             return Err(SyntheticReadbackError::UnsupportedCapabilitySchema);
         }
@@ -62,7 +65,7 @@ pub trait MonasScopedReadCapabilityVerifier {
     fn verify(
         &self,
         capability: &MonasScopedReadCapabilityV1,
-        now: DateTime<Utc>,
+        now: SyntheticReadbackUtcInstant,
     ) -> Result<(), SyntheticReadbackError>;
 }
 
@@ -75,7 +78,7 @@ pub struct SyntheticReadbackInputV1 {
     pub capability: MonasScopedReadCapabilityV1,
     pub evidence: EvidenceRefV1,
     pub bytes: Vec<u8>,
-    pub observed_at: DateTime<Utc>,
+    pub observed_at: SyntheticReadbackUtcInstant,
 }
 
 /// Redacted, immutable observation of one exact synthetic read-back.
@@ -90,8 +93,8 @@ pub struct SyntheticReadbackSettlementV1 {
     pub evidence: EvidenceRefV1,
     pub size_bytes: u64,
     pub content_sha256: String,
-    pub observed_at: DateTime<Utc>,
-    pub retain_until: DateTime<Utc>,
+    pub observed_at: SyntheticReadbackUtcInstant,
+    pub retain_until: SyntheticReadbackUtcInstant,
     pub retention_class: &'static str,
 }
 
@@ -128,7 +131,10 @@ pub fn verify_synthetic_scoped_readback(
         size_bytes,
         content_sha256,
         observed_at: input.observed_at,
-        retain_until: input.observed_at + Duration::days(7),
+        retain_until: input
+            .observed_at
+            .checked_add_whole_seconds(SEVEN_DAY_RETENTION_SECONDS)
+            .ok_or(SyntheticReadbackError::InvalidRetentionWindow)?,
         retention_class: SYNTHETIC_SEVEN_DAY_RETENTION_CLASS,
     })
 }
@@ -138,6 +144,7 @@ pub fn verify_synthetic_scoped_readback(
 pub enum SyntheticReadbackError {
     UnsupportedCapabilitySchema,
     InvalidCapability,
+    InvalidRetentionWindow,
     InvalidObject(ReferenceValidationError),
     InvalidEvidence(ReferenceValidationError),
     ExpiredCapability,
@@ -151,7 +158,10 @@ impl Display for SyntheticReadbackError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
             Self::UnsupportedCapabilitySchema => "unsupported_capability_schema",
-            Self::InvalidCapability | Self::InvalidObject(_) | Self::InvalidEvidence(_) => {
+            Self::InvalidCapability
+            | Self::InvalidRetentionWindow
+            | Self::InvalidObject(_)
+            | Self::InvalidEvidence(_) => {
                 "invalid_input"
             }
             Self::ExpiredCapability | Self::CapabilityDenied => "capability_denied",
@@ -178,14 +188,13 @@ fn valid_identifier(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
 
     struct Accept;
     impl MonasScopedReadCapabilityVerifier for Accept {
         fn verify(
             &self,
             _: &MonasScopedReadCapabilityV1,
-            _: DateTime<Utc>,
+            _: SyntheticReadbackUtcInstant,
         ) -> Result<(), SyntheticReadbackError> {
             Ok(())
         }
@@ -196,7 +205,7 @@ mod tests {
         fn verify(
             &self,
             _: &MonasScopedReadCapabilityV1,
-            _: DateTime<Utc>,
+            _: SyntheticReadbackUtcInstant,
         ) -> Result<(), SyntheticReadbackError> {
             Err(SyntheticReadbackError::CapabilityDenied)
         }
@@ -212,14 +221,15 @@ mod tests {
         evidence.object_ref.content_digest.value = format!("{:x}", Sha256::digest(&bytes));
         evidence.object_ref.domain_digest.value = evidence.object_ref.expected_domain_digest();
         evidence.domain_digest.value = evidence.expected_domain_digest();
-        let observed_at = Utc.with_ymd_and_hms(2026, 8, 3, 10, 0, 0).unwrap();
+        let observed_at = SyntheticReadbackUtcInstant::from_rfc3339("2026-08-03T10:00:00Z")
+            .expect("fixture UTC time");
         SyntheticReadbackInputV1 {
             capability: MonasScopedReadCapabilityV1 {
                 schema: MONAS_SCOPED_READ_CAPABILITY_V1_SCHEMA.to_owned(),
                 capability_id: "demo.capability.1".to_owned(),
                 session_id: "demo.session.1".to_owned(),
                 object: evidence.object_ref.clone(),
-                expires_at: observed_at + Duration::minutes(5),
+                expires_at: observed_at.checked_add_whole_seconds(300).unwrap(),
             },
             evidence,
             bytes,
@@ -233,8 +243,61 @@ mod tests {
         let result = verify_synthetic_scoped_readback(&Accept, &input).expect("read-back");
         assert_eq!(result.object, input.capability.object);
         assert_eq!(result.size_bytes, input.bytes.len() as u64);
-        assert_eq!(result.retain_until, input.observed_at + Duration::days(7));
+        assert_eq!(
+            result.retain_until,
+            SyntheticReadbackUtcInstant::from_rfc3339("2026-08-10T10:00:00Z").unwrap(),
+        );
         assert_eq!(result.retention_class, SYNTHETIC_SEVEN_DAY_RETENTION_CLASS);
+    }
+
+    #[test]
+    fn preserves_legacy_leap_order_and_retention_without_normalizing_expiry() {
+        let ordinary = SyntheticReadbackUtcInstant::from_unix_parts(-1, 999_999_999).unwrap();
+        let leap =
+            SyntheticReadbackUtcInstant::from_rfc3339("1970-01-01T04:14:60.123456789+04:15")
+                .unwrap();
+        let following = SyntheticReadbackUtcInstant::from_unix_parts(0, 0).unwrap();
+        assert_eq!(leap.unix_parts(), (-1, 1_123_456_789));
+        assert!(ordinary < leap && leap < following);
+
+        // The former typed API could retain a leap marker after a
+        // seconds-resolution offset was reapplied as UTC.
+        let shifted = SyntheticReadbackUtcInstant::from_unix_parts(1, 1_123_456_789).unwrap();
+        assert_eq!(
+            shifted.checked_add_whole_seconds(SEVEN_DAY_RETENTION_SECONDS).unwrap().unix_parts(),
+            (604_801, 123_456_789),
+        );
+
+        let mut fixture = input();
+        fixture.observed_at = leap;
+        fixture.capability.expires_at = following;
+        let result = verify_synthetic_scoped_readback(&Accept, &fixture).unwrap();
+        assert_eq!(result.observed_at, leap);
+        assert_eq!(result.retain_until.unix_parts(), (604_799, 123_456_789));
+
+        fixture.capability.expires_at = leap;
+        assert_eq!(
+            verify_synthetic_scoped_readback(&Accept, &fixture),
+            Err(SyntheticReadbackError::ExpiredCapability),
+        );
+    }
+
+    #[test]
+    fn checked_fixture_range_fails_closed_on_retention_overflow() {
+        assert!(SyntheticReadbackUtcInstant::from_unix_parts(-8_334_601_228_800, 0).is_some());
+        assert!(SyntheticReadbackUtcInstant::from_unix_parts(-8_334_601_228_801, 0).is_none());
+        assert!(SyntheticReadbackUtcInstant::from_unix_parts(8_210_266_876_800, 0).is_none());
+        assert!(SyntheticReadbackUtcInstant::from_unix_parts(0, 2_000_000_000).is_none());
+
+        let mut fixture = input();
+        fixture.observed_at = SyntheticReadbackUtcInstant::from_unix_parts(8_210_266_876_798, 0)
+            .unwrap();
+        fixture.capability.expires_at =
+            SyntheticReadbackUtcInstant::from_unix_parts(8_210_266_876_799, 0).unwrap();
+        assert_eq!(
+            verify_synthetic_scoped_readback(&Accept, &fixture),
+            Err(SyntheticReadbackError::InvalidRetentionWindow),
+        );
     }
 
     #[test]

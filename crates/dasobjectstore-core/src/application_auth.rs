@@ -12,7 +12,7 @@ use crate::application_auth_v2::{
 use crate::ids::StoreId;
 use crate::ingress::IngressOrigin;
 use crate::object_type::ObjectType;
-use chrono::{DateTime, Utc};
+use crate::utc::timestamp_compat::parse_rfc3339;
 use serde::{Deserialize, Serialize};
 use std::fmt::{self, Display};
 
@@ -932,12 +932,10 @@ fn validate_binding_id(
     Ok(())
 }
 
-fn parse_rfc3339_seconds(value: &str) -> Result<u64, ApplicationAuthValidationError> {
-    let timestamp = DateTime::parse_from_rfc3339(value)
-        .map_err(|_| ApplicationAuthValidationError::InvalidBinding)?
-        .with_timezone(&Utc)
-        .timestamp();
-    u64::try_from(timestamp).map_err(|_| ApplicationAuthValidationError::InvalidBinding)
+pub(crate) fn parse_rfc3339_seconds(value: &str) -> Result<u64, ApplicationAuthValidationError> {
+    let timestamp =
+        parse_rfc3339(value).map_err(|_| ApplicationAuthValidationError::InvalidBinding)?;
+    u64::try_from(timestamp.unix_seconds()).map_err(|_| ApplicationAuthValidationError::InvalidBinding)
 }
 
 fn validate_logical_path(
@@ -1022,6 +1020,36 @@ fn has_duplicates<T: Eq>(values: &[T]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn governed_binding_timestamps_preserve_legacy_epoch_and_rejections() {
+        for (raw, expected) in [
+            ("1970-01-01T00:00:00Z", 0),
+            ("1970-01-01 01:00:00.123456789123+01:00", 0),
+            ("1970-01-01t00:00:00−00:01", 60),
+            ("1970-01-01T00:00:60.999999999Z", 59),
+            ("2000-02-29T00:00:00z", 951_782_400),
+            ("9999-12-31T23:59:59-23:59", 253_402_387_139),
+        ] {
+            assert_eq!(parse_rfc3339_seconds(raw), Ok(expected), "{raw}");
+        }
+        for raw in [
+            "1969-12-31T23:59:59.999999999Z",
+            "1970-01-01T00:00:00+00:01",
+            "1900-02-29T00:00:00Z",
+            "1970-01-01X00:00:00Z",
+            "1970-01-01T00:00:00.Z",
+            "1970-01-01T00:00:00+00:60",
+            "1970-01-01T00:00:00+0000",
+            "1970-01-01T00:00:00Z ",
+        ] {
+            assert_eq!(
+                parse_rfc3339_seconds(raw),
+                Err(ApplicationAuthValidationError::InvalidBinding),
+                "{raw}",
+            );
+        }
+    }
 
     fn scope() -> ApplicationScope {
         ApplicationScope {

@@ -6,12 +6,12 @@
 //! examined.  It does not record S6 and is not authority to build, install, or
 //! activate a package.
 
+use crate::utc::timestamp_compat::parse_rfc3339;
 use crate::{
     AuthorityScopeV1, DigestV1, EvidenceRefV1, JenkinsDossierEvidenceProjectionV1, ObjectRefV1,
     JENKINS_DOSSIER_EVIDENCE_PROJECTION_V1_SCHEMA,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
-use chrono::DateTime;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeSet;
@@ -811,8 +811,7 @@ pub fn verify_s6_dossier_readback_receipt(
         || receipt.writer_identity == receipt.reader_identity
         || !matches!(receipt.write_outcome.as_str(), "created" | "existing-equal")
         || receipt.readback_result != "verified"
-        || !receipt.readback_at.ends_with('Z')
-        || DateTime::parse_from_rfc3339(&receipt.readback_at).is_err()
+        || !is_s6_utc_timestamp(&receipt.readback_at)
         || receipt.receipt_digest != receipt_digest(&receipt)?
     {
         return Err(S6DossierCustodyError::InvalidReceipt);
@@ -1120,6 +1119,12 @@ fn validate_peer_channels(
     Ok(())
 }
 
+// The exact timestamp string remains part of the established receipt or grant.
+// Validate it without replacing it with normalized or reserialized text.
+fn is_s6_utc_timestamp(value: &str) -> bool {
+    value.ends_with('Z') && parse_rfc3339(value).is_ok()
+}
+
 fn validate_grant(
     grant: &S6DossierFixedPeerGrantV1,
     expected_capability: &str,
@@ -1136,8 +1141,7 @@ fn validate_grant(
         || grant.dossier_subject_sha256 != dossier_subject_sha256
         || grant.authority_scope != binding.authority_scope
         || !matches!(grant.entitlement.as_str(), "operate" | "administer")
-        || !grant.session_expires_at_utc.ends_with('Z')
-        || DateTime::parse_from_rfc3339(&grant.session_expires_at_utc).is_err()
+        || !is_s6_utc_timestamp(&grant.session_expires_at_utc)
     {
         return Err(S6DossierCustodyError::InvalidFixedPeerGrant);
     }
@@ -1432,6 +1436,26 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use std::io::Cursor;
+
+    #[test]
+    fn s6_timestamp_admission_keeps_the_original_utc_spelling_boundary() {
+        for raw in [
+            "1969-12-31T23:59:59.999999999Z",
+            "2016-12-31 23:59:60.123456789123Z",
+            "2026-01-01t00:00:00Z",
+        ] {
+            assert!(is_s6_utc_timestamp(raw), "{raw}");
+        }
+        for raw in [
+            "2026-01-01T00:00:00+00:00",
+            "2026-01-01T00:00:00z",
+            "2026-01-01T00:00:00Z ",
+            "2026-01-01T00:00:00.Z",
+            "2026-02-29T00:00:00Z",
+        ] {
+            assert!(!is_s6_utc_timestamp(raw), "{raw}");
+        }
+    }
 
     const TRAIN: &str = "das-0180-nuc";
 

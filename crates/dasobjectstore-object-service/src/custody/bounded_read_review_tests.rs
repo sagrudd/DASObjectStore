@@ -202,14 +202,14 @@ fn review_sidecar_appearing_during_read_denies_without_cleanup() {
 }
 #[test]
 fn author_sql_progress_hook_interrupts_real_recursive_work() {
-    let connection = Connection::open_in_memory().unwrap();
+    let mut connection = Connection::open_in_memory().unwrap();
     let deadline = CustodyReadLimits {
         maximum_bytes: 1,
         timeout: Duration::from_millis(20),
     }
     .start()
     .unwrap();
-    configure_read_connection(&connection, deadline).unwrap();
+    configure_read_connection(&mut connection, deadline).unwrap();
     let started = Instant::now();
     let result = connection.query_row("WITH RECURSIVE numbers(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM numbers WHERE n<1000000000) SELECT sum(n) FROM numbers", [], |r| r.get::<_,i64>(0));
     assert!(result.is_err());

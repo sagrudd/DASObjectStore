@@ -8,9 +8,9 @@
 use crate::application_auth::{
     ApplicationAuthValidationError, ApplicationOperation, GovernedBindingStatus,
     GovernedObjectStoreBindingScope, MAX_ACCESS_TOKEN_TTL_SECONDS,
+    parse_rfc3339_seconds as timestamp,
 };
 use crate::ids::StoreId;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 pub const GOVERNED_BINDING_SCHEMA_VERSION_V2: &str = "ergasterion.object-store-binding.v2";
@@ -712,14 +712,6 @@ fn validate_correlation_id(value: &str) -> Result<(), ApplicationAuthValidationE
     } else {
         Err(ApplicationAuthValidationError::UnsafeField("correlationId"))
     }
-}
-
-fn timestamp(value: &str) -> Result<u64, ApplicationAuthValidationError> {
-    let timestamp = DateTime::parse_from_rfc3339(value)
-        .map_err(|_| ApplicationAuthValidationError::InvalidBinding)?
-        .with_timezone(&Utc)
-        .timestamp();
-    u64::try_from(timestamp).map_err(|_| ApplicationAuthValidationError::InvalidBinding)
 }
 
 fn prefix_contains(allowed: &str, requested: &str) -> bool {
