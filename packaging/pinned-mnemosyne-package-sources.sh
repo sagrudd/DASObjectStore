@@ -87,7 +87,11 @@ das_package_configure_ordinary_rpm_sources() {
     printf >&2 'DAS ordinary RPM requires the selected committed manifest and standalone lock.\n'
     return 1
   fi
-  pins="$(/usr/bin/python3 -I "$repo_root/packaging/ordinary-rpm-witness-pins.py" "$repo_root")" || return 1
+  if [[ ! -x /usr/bin/python3.12 ]]; then
+    printf >&2 'DAS ordinary RPM witness requires /usr/bin/python3.12.\n'
+    return 1
+  fi
+  pins="$(/usr/bin/python3.12 -I "$repo_root/packaging/ordinary-rpm-witness-pins.py" "$repo_root")" || return 1
   read -r prosopikon_revision pistis_revision proxenos_version proxenos_revision \
     thesaurophylax_version thesaurophylax_revision <<<"$pins"
   for name in prosopikon pistis proxenos thesaurophylax; do
