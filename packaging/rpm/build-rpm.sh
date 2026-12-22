@@ -11,6 +11,34 @@ version="$(cargo metadata --no-deps --format-version 1 --manifest-path "$repo_ro
   | sed -n 's/.*"name":"dasobjectstore-cli","version":"\([^"]*\)".*/\1/p')"
 version="${version:-0.4.2}"
 release="${release:-1}"
+source_version="$version"
+prerelease_dist=
+
+# Only the ordinary numbered EL10 development series uses a projected EVR.
+# The caller still owns selection/admission; this does not authorize a build.
+das_rpm_coordinate() {
+  local dist="$1" number='(0|[1-9][0-9]*)'
+  case "$source_version" in
+    *[-+]*)
+      if ! [[ "$source_version" =~ ^${number}[.]${number}[.]${number}-pre[.][1-9][0-9]*$ ]]; then
+        printf >&2 'Unsupported DASObjectStore RPM source prerelease.\n'
+        return 1
+      fi
+      if [[ "$release" != 1 || "$dist" != .el10 ]]; then
+        printf >&2 'DASObjectStore prerelease RPM requires base release 1 and EL10.\n'
+        return 1
+      fi
+      version="${source_version%%-*}"
+      release="1.${source_version#*-}"
+      prerelease_dist=.el10
+      ;;
+  esac
+}
+
+case "$source_version" in
+  *[-+]*) das_rpm_coordinate "$(/usr/bin/rpm --eval '%{?dist}')" ;;
+  *) das_rpm_coordinate '' ;;
+esac
 
 if ! command -v rpmbuild >/dev/null 2>&1; then
   cat >&2 <<ERROR
@@ -500,6 +528,28 @@ SOURCE_DATE_EPOCH="$DAS_PACKAGE_SOURCE_EPOCH" rpmbuild \
   --define "_topdir $rpm_root" \
   --define "_build_id_links none" \
   -bb "$spec_path"
+
+if [[ -n "$prerelease_dist" ]]; then
+  # Stop on ambiguity or a substituted output; stable artifact discovery is
+  # intentionally unchanged. This identifies the RPM, not its trust status.
+  outputs=( "$rpm_root"/RPMS/*/"${package_name}-${version}-${release}${prerelease_dist}".*.rpm )
+  if [[ "${#outputs[@]}" != 1 || ! -f "${outputs[0]}" || -L "${outputs[0]}" ]]; then
+    printf >&2 'Expected one regular DASObjectStore prerelease RPM.\n'
+    exit 1
+  fi
+  package_path="${outputs[0]}"
+  architecture="${package_path%.rpm}"
+  architecture="${architecture##*.}"
+  header="$(/usr/bin/rpm -qp --qf '%{NAME}|%{EPOCHNUM}|%{VERSION}|%{RELEASE}|%{ARCH}' "$package_path")"
+  if [[ "$header" != "$package_name|0|$version|$release$prerelease_dist|$architecture" ]]; then
+    printf >&2 'DASObjectStore prerelease RPM header identity differs.\n'
+    exit 1
+  fi
+  das_package_write_provenance "$package_path" appliance "$architecture"
+  das_package_write_pinned_dependency_provenance "$package_path"
+  printf '%s\n' "$package_path"
+  exit 0
+fi
 
 find "$rpm_root/RPMS" -type f -name "${package_name}-${version}-${release}*.rpm" -print | while read -r package_path; do
   das_package_write_provenance "$package_path" appliance "$(rpm -qp --qf '%{ARCH}' "$package_path")"
