@@ -172,7 +172,6 @@ fn write_registry(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{DateTime, Utc};
     use prosopikon_core::{
         AuthorityMetadata, AuthoritySnapshot, Principal, PrincipalKind, AUTHORITY_CONTRACT_VERSION,
     };
@@ -194,7 +193,7 @@ mod tests {
                     contract_version: AUTHORITY_CONTRACT_VERSION.to_owned(),
                     authority_id,
                     revision: 0,
-                    generated_at_utc: DateTime::<Utc>::from_timestamp(1_750_000_000, 0).unwrap(),
+                    generated_at_utc: prosopikon_core::RecordUtcInstant::from_unix_parts(1_750_000_000, 0).unwrap(),
                 },
                 principals,
                 tenants: Vec::new(),
@@ -210,7 +209,7 @@ mod tests {
     }
 
     fn principal(id: u128, email: Option<&str>, status: PrincipalStatus) -> Principal {
-        let now = DateTime::<Utc>::from_timestamp(1_750_000_000, 0).unwrap();
+        let now = prosopikon_core::RecordUtcInstant::from_unix_parts(1_750_000_000, 0).unwrap();
         Principal {
             principal_id: Uuid::from_u128(id),
             username: format!("principal-{id}"),
