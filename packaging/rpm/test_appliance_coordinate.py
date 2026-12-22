@@ -1,4 +1,5 @@
 """Native, metadata-only checks of the real DAS appliance RPM producer."""
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -8,6 +9,31 @@ HERE = Path(__file__).resolve().parent
 SOURCE = (HERE / "build-rpm.sh").read_text()
 COORDINATE = SOURCE.split("\ndas_rpm_coordinate() {", 1)[1].split("\ncase ", 1)[0]
 HEADER = SOURCE.split('<<SPEC\n', 1)[1].split("\n%description", 1)[0]
+FUNCTIONS = "das_rpm_coordinate() {" + COORDINATE + "\n"
+NATIVE_HEADER = "dasobjectstore|0|0.188.17|1.pre.2.el10|x86_64"
+NATIVE_FILENAME = "dasobjectstore-0.188.17-1.pre.2.el10.x86_64.rpm"
+
+
+def run_function(body, *arguments):
+    return subprocess.run(
+        ["/bin/bash", "-c", "set -euo pipefail\n" + FUNCTIONS + body, "fixture", *map(str, arguments)],
+        capture_output=True, text=True, check=False,
+    )
+
+
+def select_output(output, header=NATIVE_HEADER):
+    return run_function("""
+package_name=dasobjectstore
+version=0.188.17
+release=1.pre.2
+prerelease_dist=.el10
+prerelease_arch=x86_64
+fixture_header=$2
+# Mock only the native RPM reader; use genuine fresh directories and file
+# selection. rpmspec separately verifies the metadata rendering below.
+das_rpm_read_header() { printf '%s' "$fixture_header"; }
+das_select_prerelease_output "$1"
+""", output, header)
 
 
 def render(version, dist, release="1"):
@@ -61,6 +87,69 @@ class ApplianceCoordinateTests(unittest.TestCase):
         for dist, release in ((".el9", "1"), (".el10_2", "1"), ("", "1"), (".el10", "3")):
             with self.subTest(dist=dist, release=release):
                 self.assertNotEqual(render("0.188.17-pre.2", dist, release).returncode, 0)
+
+    def test_prerelease_holds_predeclared_native_x86_64(self):
+        okay = run_function(
+            'das_require_prerelease_architecture "$1" "$2"; printf "%s" "$prerelease_arch"',
+            "x86_64", "x86_64")
+        self.assertEqual((okay.returncode, okay.stdout), (0, "x86_64"))
+        for runtime, target in (("aarch64", "aarch64"), ("x86_64", "aarch64"), ("aarch64", "x86_64")):
+            with self.subTest(runtime=runtime, target=target):
+                result = run_function('das_require_prerelease_architecture "$1" "$2"', runtime, target)
+                self.assertNotEqual(result.returncode, 0)
+
+    def test_prerelease_selects_fresh_attempt_not_retained_matching_rpm(self):
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root).resolve() / "target"
+            stale = target / "rpm/rpmbuild/RPMS/x86_64" / NATIVE_FILENAME
+            stale.parent.mkdir(parents=True)
+            stale.write_bytes(b"retained expected package; not from this attempt")
+            first = run_function('das_fresh_prerelease_workspace "$1"; printf "%s" "$prerelease_workspace"', target)
+            second = run_function('das_fresh_prerelease_workspace "$1"; printf "%s" "$prerelease_workspace"', target)
+            self.assertEqual((first.returncode, second.returncode), (0, 0))
+            first, second = Path(first.stdout), Path(second.stdout)
+            self.assertEqual((first.parent, second.parent), (target, target))
+            self.assertNotEqual(first, second)
+            output = first / "rpmbuild/RPMS"
+            fresh = output / "x86_64" / NATIVE_FILENAME
+            fresh.parent.mkdir(parents=True)
+            self.assertNotEqual(select_output(output).returncode, 0)
+            fresh.write_bytes(b"new attempt")
+            result = select_output(output)
+            self.assertEqual((result.returncode, result.stdout.strip()), (0, str(fresh)), result.stderr)
+            self.assertTrue(stale.exists())
+
+    def test_prerelease_denies_wrong_arch_extra_file_and_symlink_or_hardlink(self):
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root).resolve() / "rpmbuild/RPMS"
+            exact = output / "x86_64" / NATIVE_FILENAME
+            exact.parent.mkdir(parents=True)
+            wrong = output / "aarch64" / NATIVE_FILENAME.replace("x86_64", "aarch64")
+            wrong.parent.mkdir()
+            wrong.write_bytes(b"foreign architecture")
+            self.assertNotEqual(select_output(output, NATIVE_HEADER.replace("x86_64", "aarch64")).returncode, 0)
+            exact.write_bytes(b"candidate")
+            self.assertNotEqual(select_output(output).returncode, 0)
+            wrong.unlink()
+            self.assertNotEqual(select_output(output, NATIVE_HEADER.replace("x86_64", "aarch64")).returncode, 0)
+            foreign = output.parent / "foreign"
+            exact.rename(foreign)
+            exact.symlink_to(foreign)
+            self.assertNotEqual(select_output(output).returncode, 0)
+            exact.unlink()
+            os.link(foreign, exact)
+            self.assertNotEqual(select_output(output).returncode, 0)
+
+    def test_prerelease_provenance_rejects_a_revision_other_than_checkout(self):
+        body = """
+repo_root=/fixture
+fixture_head=$1
+DAS_PACKAGE_SOURCE_REVISION=$2
+git() { printf '%s\n' "$fixture_head"; }
+das_check_prerelease_source_identity
+"""
+        self.assertEqual(run_function(body, "a" * 40, "a" * 40).returncode, 0)
+        self.assertNotEqual(run_function(body, "a" * 40, "b" * 40).returncode, 0)
 
     def test_prerelease_rejects_unknown_or_ambiguous_source_spellings(self):
         for version in ("0.188.17-pre.0", "0.188.17-pre.02", "0.188.17-rc.2",

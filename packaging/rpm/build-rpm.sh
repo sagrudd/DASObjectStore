@@ -13,6 +13,7 @@ version="${version:-0.4.2}"
 release="${release:-1}"
 source_version="$version"
 prerelease_dist=
+prerelease_arch=
 
 # Only the ordinary numbered EL10 development series uses a projected EVR.
 # The caller still owns selection/admission; this does not authorize a build.
@@ -35,8 +36,71 @@ das_rpm_coordinate() {
   esac
 }
 
+das_require_prerelease_architecture() {
+  if [[ "$1" != x86_64 || "$2" != x86_64 ]]; then
+    printf >&2 'Ordinary DASObjectStore prerelease RPM requires a native x86_64 target.\n'
+    return 1
+  fi
+  prerelease_arch=x86_64
+}
+
+das_check_prerelease_source_identity() {
+  local actual
+  actual="$(git -C "$repo_root" rev-parse --verify HEAD)" || return 1
+  if ! [[ "$actual" =~ ^[0-9a-f]{40}$ && "$actual" == "$DAS_PACKAGE_SOURCE_REVISION" ]]; then
+    printf >&2 'DASObjectStore prerelease provenance differs from the actual checkout.\n'
+    return 1
+  fi
+}
+
+das_fresh_prerelease_workspace() {
+  local target="$1"
+  if ! [[ "$target" = /* && -d "$target" && ! -L "$target" && -O "$target" ]]; then
+    printf >&2 'Prerelease RPM staging requires the owned Cargo target directory.\n'
+    return 1
+  fi
+  # Cache reuse can retain the normal rpm/ tree. This attempt never reads or
+  # overwrites a retained package, even when it has the exact expected NEVRA.
+  prerelease_workspace="$(mktemp -d "$target/.das-appliance-rpm.XXXXXXXX")"
+}
+
+das_rpm_read_header() {
+  /usr/bin/rpm -qp --qf '%{NAME}|%{EPOCHNUM}|%{VERSION}|%{RELEASE}|%{ARCH}' "$1"
+}
+
+das_select_prerelease_output() {
+  local output_root="$1" inventory expected header
+  local -a outputs=()
+  if ! [[ -d "$output_root" && ! -L "$output_root" && "$prerelease_arch" == x86_64
+          && ! -L "$output_root/$prerelease_arch" ]]; then
+    printf >&2 'DASObjectStore prerelease RPM output layout differs.\n'
+    return 1
+  fi
+  expected="$output_root/$prerelease_arch/$package_name-$version-$release$prerelease_dist.$prerelease_arch.rpm"
+  inventory="${output_root%/RPMS}/.ordinary-rpm-outputs"
+  # Check find's exit directly rather than dropping it in a process
+  # substitution. Extra, foreign-architecture and symlink .rpm files count.
+  find -P "$output_root" -name '*.rpm' -print0 >"$inventory" || return 1
+  mapfile -d '' -t outputs <"$inventory"
+  if [[ "${#outputs[@]}" != 1 || "${outputs[0]}" != "$expected"
+        || ! -f "$expected" || -L "$expected" || "$(stat -c '%h' -- "$expected")" != 1 ]]; then
+    printf >&2 'Expected only the fresh regular DASObjectStore prerelease RPM.\n'
+    return 1
+  fi
+  header="$(das_rpm_read_header "$expected")" || return 1
+  if [[ "$header" != "$package_name|0|$version|$release$prerelease_dist|$prerelease_arch" ]]; then
+    printf >&2 'DASObjectStore prerelease RPM header identity differs.\n'
+    return 1
+  fi
+  printf '%s\n' "$expected"
+}
+
 case "$source_version" in
-  *[-+]*) das_rpm_coordinate "$(/usr/bin/rpm --eval '%{?dist}')" ;;
+  *[-+]*)
+    das_rpm_coordinate "$(/usr/bin/rpm --eval '%{?dist}')"
+    das_require_prerelease_architecture "$(uname -m)" "$(/usr/bin/rpm --eval '%{_target_cpu}')"
+    das_check_prerelease_source_identity
+    ;;
   *) das_rpm_coordinate '' ;;
 esac
 
@@ -75,8 +139,14 @@ cargo build --release --locked -p dasobjectstore-mnemosyne --bin dasobjectstore-
 cargo build --release --locked -p dasobjectstore-mnemosyne --bin dasobjectstore-authority-retirement-finalize --manifest-path "$repo_root/Cargo.toml"
 
 cargo_target_dir="$(das_cargo_target_dir "$repo_root")"
-rpm_root="$cargo_target_dir/rpm/rpmbuild"
-staging_root="$cargo_target_dir/rpm/staging"
+if [[ -n "$prerelease_dist" ]]; then
+  das_fresh_prerelease_workspace "$cargo_target_dir"
+  rpm_root="$prerelease_workspace/rpmbuild"
+  staging_root="$prerelease_workspace/staging"
+else
+  rpm_root="$cargo_target_dir/rpm/rpmbuild"
+  staging_root="$cargo_target_dir/rpm/staging"
+fi
 payload_name="${package_name}-${version}"
 payload_root="$staging_root/$payload_name"
 spec_path="$rpm_root/SPECS/${package_name}.spec"
@@ -524,29 +594,24 @@ fi
 - Build native RPM package from shared Linux service assets.
 SPEC
 
-SOURCE_DATE_EPOCH="$DAS_PACKAGE_SOURCE_EPOCH" rpmbuild \
-  --define "_topdir $rpm_root" \
-  --define "_build_id_links none" \
-  -bb "$spec_path"
+rpm_flags=(--define "_topdir $rpm_root" --define "_build_id_links none")
+if [[ -n "$prerelease_dist" ]]; then
+  install -d "$rpm_root/TMP"
+  rpm_flags+=(--define "_tmppath $rpm_root/TMP")
+fi
+SOURCE_DATE_EPOCH="$DAS_PACKAGE_SOURCE_EPOCH" rpmbuild "${rpm_flags[@]}" -bb "$spec_path"
 
 if [[ -n "$prerelease_dist" ]]; then
-  # Stop on ambiguity or a substituted output; stable artifact discovery is
-  # intentionally unchanged. This identifies the RPM, not its trust status.
-  outputs=( "$rpm_root"/RPMS/*/"${package_name}-${version}-${release}${prerelease_dist}".*.rpm )
-  if [[ "${#outputs[@]}" != 1 || ! -f "${outputs[0]}" || -L "${outputs[0]}" ]]; then
-    printf >&2 'Expected one regular DASObjectStore prerelease RPM.\n'
-    exit 1
-  fi
-  package_path="${outputs[0]}"
-  architecture="${package_path%.rpm}"
-  architecture="${architecture##*.}"
-  header="$(/usr/bin/rpm -qp --qf '%{NAME}|%{EPOCHNUM}|%{VERSION}|%{RELEASE}|%{ARCH}' "$package_path")"
-  if [[ "$header" != "$package_name|0|$version|$release$prerelease_dist|$architecture" ]]; then
-    printf >&2 'DASObjectStore prerelease RPM header identity differs.\n'
-    exit 1
-  fi
-  das_package_write_provenance "$package_path" appliance "$architecture"
+  package_path="$(das_select_prerelease_output "$rpm_root/RPMS")"
+  das_check_prerelease_source_identity
+  das_package_write_provenance "$package_path" appliance "$prerelease_arch"
   das_package_write_pinned_dependency_provenance "$package_path"
+  # Terraform reads the returned RPM and its sidecars after this subprocess
+  # exits. Retain only those outputs; clean this attempt's temporary payload,
+  # never the reusable Cargo target or the historical rpm/ staging path.
+  rm -rf -- "$staging_root" "$rpm_root/BUILD" "$rpm_root/BUILDROOT" "$rpm_root/SOURCES" \
+    "$rpm_root/SPECS" "$rpm_root/SRPMS" "$rpm_root/TMP"
+  rm -f -- "$rpm_root/.ordinary-rpm-outputs"
   printf '%s\n' "$package_path"
   exit 0
 fi
