@@ -58,7 +58,7 @@ pub fn accept_monas_host_session(
     let session = auth_store
         .verify_session_identity(&issue.username, &issue.session_token)
         .map_err(|err| HostSessionAdapterError::MonasSession(err.to_string()))?;
-    let session_expiry = session.expires_at_utc.timestamp();
+    let session_expiry = session.expires_at_utc.unix_parts().0;
     let context_expiry = session_expiry.min(
         accepted_at_unix_seconds
             .checked_add(HOST_ADAPTER_CONTEXT_TTL_SECONDS)
@@ -132,7 +132,7 @@ impl HostAuthenticationContextVerifier for MonasLiveVerifier<'_> {
             .verify_session_identity(&self.issue.username, &self.issue.session_token)
             .map_err(|err| err.to_string())?;
         if session.principal_id.to_string() != context.subject_id
-            || session.expires_at_utc.timestamp() != self.expected_expiry
+            || session.expires_at_utc.unix_parts().0 != self.expected_expiry
             || context.session_id != session.session_id.to_string()
         {
             return Err("Monas session identity changed during adaptation".to_string());

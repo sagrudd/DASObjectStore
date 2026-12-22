@@ -349,9 +349,9 @@ fn registration_token_from_prosopikon(
 fn session_token_from_prosopikon(token: ProsopikonSessionTokenRecord) -> SessionTokenRecord {
     SessionTokenRecord {
         token_hash: token.token_hash,
-        issued_at_unix_seconds: token.issued_at_utc.timestamp(),
-        expires_at_unix_seconds: token.expires_at_utc.timestamp(),
-        revoked_at_unix_seconds: token.revoked_at_utc.map(|timestamp| timestamp.timestamp()),
+        issued_at_unix_seconds: token.issued_at_utc.unix_parts().0,
+        expires_at_unix_seconds: token.expires_at_utc.unix_parts().0,
+        revoked_at_unix_seconds: token.revoked_at_utc.map(|timestamp| timestamp.unix_parts().0),
     }
 }
 
@@ -371,7 +371,7 @@ fn register_response_from_prosopikon(response: ProsopikonRegisterResponse) -> Re
     RegisterResponse {
         username: response.username,
         session_token: response.session_token,
-        expires_at_unix_seconds: response.expires_at_utc.timestamp(),
+        expires_at_unix_seconds: response.expires_at_utc.unix_parts().0,
     }
 }
 
@@ -379,7 +379,7 @@ fn login_response_from_prosopikon(response: ProsopikonLoginResponse) -> LoginRes
     LoginResponse {
         username: response.username,
         session_token: response.session_token,
-        expires_at_unix_seconds: response.expires_at_utc.timestamp(),
+        expires_at_unix_seconds: response.expires_at_utc.unix_parts().0,
     }
 }
 
@@ -389,7 +389,7 @@ fn session_check_response_from_prosopikon(
     SessionCheckResponse {
         username: response.username,
         valid: response.valid,
-        expires_at_unix_seconds: response.expires_at_utc.timestamp(),
+        expires_at_unix_seconds: response.expires_at_utc.unix_parts().0,
     }
 }
 
