@@ -1,4 +1,5 @@
 use super::*;
+use crate::timestamp::parse_rfc3339;
 use dasobjectstore_core::backend::BackendObjectKey;
 
 const MONAS_PHOREUS_STORE_ID: &str = "phoreus";
@@ -145,15 +146,16 @@ where
             .map_err(|error| ObjectBrowserAccessFailure::InvalidVerifiedSubject {
                 message: error.to_string(),
             })?;
-        let now = chrono::DateTime::parse_from_rfc3339(&self.clock.now_utc()).map_err(|_| {
+        let now = parse_rfc3339(&self.clock.now_utc()).map_err(|_| {
             ObjectBrowserAccessFailure::InvalidVerifiedSubject {
                 message: "daemon clock is invalid".to_owned(),
             }
         })?;
-        let expires = chrono::DateTime::parse_from_rfc3339(&authority.session_expires_at_utc)
-            .map_err(|_| ObjectBrowserAccessFailure::InvalidVerifiedSubject {
+        let expires = parse_rfc3339(&authority.session_expires_at_utc).map_err(|_| {
+            ObjectBrowserAccessFailure::InvalidVerifiedSubject {
                 message: "session expiry is invalid".to_owned(),
-            })?;
+            }
+        })?;
         if expires <= now {
             return Err(ObjectBrowserAccessFailure::InvalidVerifiedSubject {
                 message: "verified Pistis session has expired".to_owned(),

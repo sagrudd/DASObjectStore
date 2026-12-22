@@ -16,8 +16,8 @@ use sha2::{Digest, Sha256};
 use std::fmt::{self, Display};
 use std::io::{self, Read, Write};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
     Arc,
+    atomic::{AtomicBool, Ordering},
 };
 
 pub const PROVIDER_STREAM_SCHEMA_VERSION_V1: &str = "dasobjectstore.provider_stream.v1";
@@ -182,7 +182,7 @@ impl ExpeditionRetainedDossierWriteV1 {
         }
         validate_sha256(&self.dossier_digest, "retained_dossier.dossier_digest")
             .map_err(|_| ProviderStreamValidationError::InvalidRetainedDossierDigest)?;
-        chrono::DateTime::parse_from_rfc3339(&self.session_expires_at_utc)
+        crate::timestamp::parse_rfc3339(&self.session_expires_at_utc)
             .map_err(|_| ProviderStreamValidationError::InvalidRetainedDossierAuthority)?;
         Ok(())
     }
@@ -1014,6 +1014,23 @@ mod tests {
             }
             assert!(invalid.validate().is_err(), "{mutation} must fail closed");
         }
+    }
+
+    #[test]
+    fn retained_dossier_preserves_timestamp_authority_validation() {
+        let mut request = upload_request();
+        request.object.object_id = "expedition/dossiers/dossier-1.json".to_owned();
+        let mut authority = retained_dossier();
+        authority.session_expires_at_utc = "2026-08-13 19:00:00.1234567899+01:00".to_owned();
+        request.retained_dossier = Some(authority.clone());
+        request.validate().expect("legacy timestamp spelling");
+
+        authority.session_expires_at_utc = "2026-08-13T18:00:00.Z".to_owned();
+        request.retained_dossier = Some(authority);
+        assert!(matches!(
+            request.validate(),
+            Err(ProviderStreamValidationError::InvalidRetainedDossierAuthority)
+        ));
     }
 
     #[test]

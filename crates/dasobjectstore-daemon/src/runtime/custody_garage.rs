@@ -8,15 +8,16 @@ mod bounded;
 pub use bounded::BoundedGarageCustodyReader;
 
 use super::service::{
-    docker_compose_args, garage_exec_args, GarageServiceRuntimeConfig, ServiceCommandRunner,
+    GarageServiceRuntimeConfig, ServiceCommandRunner, docker_compose_args, garage_exec_args,
 };
+use crate::timestamp::parse_rfc3339;
 use dasobjectstore_object_service::{
-    custody_object_key, custody_provisioning_request_sha256, custody_store_definition_sha256,
-    plan_custody_garage_provisioning, CustodyFreshBucketProofV1, CustodyGarageCredential,
+    CUSTODY_FRESH_BUCKET_PROOF_SCHEMA_V1, CUSTODY_OBJECT_LOCK_HOLD_AUTHORITY,
+    CUSTODY_OBJECT_LOCK_POLICY_ID, CustodyFreshBucketProofV1, CustodyGarageCredential,
     CustodyGarageProvisionerIdentity, CustodyGarageProvisioningRequest, CustodyObjectLockPolicyV1,
     CustodyObjectReader, CustodyObjectState, CustodyObjectWriter, CustodyStoreDefinitionV1,
-    ObjectServiceError, CUSTODY_FRESH_BUCKET_PROOF_SCHEMA_V1, CUSTODY_OBJECT_LOCK_HOLD_AUTHORITY,
-    CUSTODY_OBJECT_LOCK_POLICY_ID,
+    ObjectServiceError, custody_object_key, custody_provisioning_request_sha256,
+    custody_store_definition_sha256, plan_custody_garage_provisioning,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -25,9 +26,9 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(test)]
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -595,7 +596,7 @@ impl<'a, R: ServiceCommandRunner> GarageCustodyS3Writer<'a, R> {
     ) -> Result<Self, ObjectServiceError> {
         object_lock_policy.validate()?;
         let retention_until_utc = retention_until_utc.into();
-        chrono::DateTime::parse_from_rfc3339(&retention_until_utc).map_err(|error| {
+        parse_rfc3339(&retention_until_utc).map_err(|error| {
             invalid(format!(
                 "custody object-lock retention timestamp is invalid: {error}"
             ))
@@ -1165,12 +1166,12 @@ mod tests {
     use crate::runtime::{DaemonServiceRuntimeError, ServiceCommandOutput};
     use dasobjectstore_core::ids::StoreId;
     use dasobjectstore_object_service::{
-        CustodyAssuranceClass, CustodyGarageCredential, CustodyGarageProvisionerIdentity,
-        CustodyRetentionPolicyV1, CustodyStoreProfileV1, CUSTODY_OVERLAY_SCHEMA_V1,
-        CUSTODY_PROFILE_V1,
+        CUSTODY_OVERLAY_SCHEMA_V1, CUSTODY_PROFILE_V1, CustodyAssuranceClass,
+        CustodyGarageCredential, CustodyGarageProvisionerIdentity, CustodyRetentionPolicyV1,
+        CustodyStoreProfileV1,
     };
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
@@ -1214,26 +1215,32 @@ mod tests {
             )
             .expect("first credential use");
         assert!(!format!("{credential:?}").contains(secret));
-        assert!(resolver
-            .consume_one_use(
-                CustodyRuntimeCredentialRole::Writer,
-                "systemd-credential://opaque-writer-once",
-                "custody-store",
-                &"a".repeat(64),
-            )
-            .is_err());
+        assert!(
+            resolver
+                .consume_one_use(
+                    CustodyRuntimeCredentialRole::Writer,
+                    "systemd-credential://opaque-writer-once",
+                    "custody-store",
+                    &"a".repeat(64),
+                )
+                .is_err()
+        );
         let markers = fs::read_dir(&consumption_root)
             .expect("marker root")
             .collect::<Result<Vec<_>, _>>()
             .expect("marker entries");
         assert_eq!(markers.len(), 1);
-        assert!(markers[0]
-            .file_name()
-            .to_string_lossy()
-            .ends_with(".consumed"));
-        assert!(fs::read(markers[0].path())
-            .expect("marker bytes")
-            .is_empty());
+        assert!(
+            markers[0]
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".consumed")
+        );
+        assert!(
+            fs::read(markers[0].path())
+                .expect("marker bytes")
+                .is_empty()
+        );
         assert!(!markers[0].file_name().to_string_lossy().contains(secret));
         let _ = fs::remove_dir_all(root);
     }
@@ -1256,14 +1263,16 @@ mod tests {
         )
         .expect("systemd resolver");
 
-        assert!(resolver
-            .consume_one_use(
-                CustodyRuntimeCredentialRole::Reader,
-                "file:///tmp/credential",
-                "custody-store",
-                &"a".repeat(64),
-            )
-            .is_err());
+        assert!(
+            resolver
+                .consume_one_use(
+                    CustodyRuntimeCredentialRole::Reader,
+                    "file:///tmp/credential",
+                    "custody-store",
+                    &"a".repeat(64),
+                )
+                .is_err()
+        );
         assert!(!consumption_root.exists());
         let _ = fs::remove_dir_all(root);
     }
@@ -1285,22 +1294,26 @@ mod tests {
         ])
         .expect("resolver");
 
-        assert!(resolver
-            .consume_one_use(
-                CustodyRuntimeCredentialRole::Reader,
-                "writer-once",
-                "custody-store",
-                "definition-digest",
-            )
-            .is_err());
-        assert!(resolver
-            .consume_one_use(
-                CustodyRuntimeCredentialRole::Writer,
-                "writer-once",
-                "custody-store",
-                "definition-digest",
-            )
-            .is_err());
+        assert!(
+            resolver
+                .consume_one_use(
+                    CustodyRuntimeCredentialRole::Reader,
+                    "writer-once",
+                    "custody-store",
+                    "definition-digest",
+                )
+                .is_err()
+        );
+        assert!(
+            resolver
+                .consume_one_use(
+                    CustodyRuntimeCredentialRole::Writer,
+                    "writer-once",
+                    "custody-store",
+                    "definition-digest",
+                )
+                .is_err()
+        );
     }
 
     #[test]
@@ -1356,17 +1369,21 @@ mod tests {
             )
             .expect("systemd resolver");
 
-            assert!(resolver
-                .consume_one_use(wrong_role, &reference, wrong_store, &wrong_digest)
-                .is_err());
-            assert!(resolver
-                .consume_one_use(
-                    CustodyRuntimeCredentialRole::Writer,
-                    &reference,
-                    "custody-store",
-                    &digest,
-                )
-                .is_err());
+            assert!(
+                resolver
+                    .consume_one_use(wrong_role, &reference, wrong_store, &wrong_digest)
+                    .is_err()
+            );
+            assert!(
+                resolver
+                    .consume_one_use(
+                        CustodyRuntimeCredentialRole::Writer,
+                        &reference,
+                        "custody-store",
+                        &digest,
+                    )
+                    .is_err()
+            );
         }
         let markers = fs::read_dir(&consumption_root)
             .expect("marker root")
@@ -1429,20 +1446,24 @@ mod tests {
             .expect("one sealed provisioning plan");
         assert_eq!(plan.store_id, definition.store_id);
         assert!(!format!("{plan:?}").contains(secret));
-        assert!(resolver
-            .consume_one_use_provisioning_request(
-                &definition.profile.provisioner_credential_reference,
-                &definition,
-            )
-            .is_err());
+        assert!(
+            resolver
+                .consume_one_use_provisioning_request(
+                    &definition.profile.provisioner_credential_reference,
+                    &definition,
+                )
+                .is_err()
+        );
         let markers = fs::read_dir(&consumption_root)
             .expect("marker root")
             .collect::<Result<Vec<_>, _>>()
             .expect("marker entries");
         assert_eq!(markers.len(), 1);
-        assert!(fs::read(markers[0].path())
-            .expect("marker bytes")
-            .is_empty());
+        assert!(
+            fs::read(markers[0].path())
+                .expect("marker bytes")
+                .is_empty()
+        );
         let _ = fs::remove_dir_all(root);
     }
 
@@ -1493,18 +1514,22 @@ mod tests {
         let mut wrong_definition = definition.clone();
         wrong_definition.bucket_name = "other-custody-bucket".to_string();
 
-        assert!(resolver
-            .consume_one_use_provisioning_request(
-                &definition.profile.provisioner_credential_reference,
-                &wrong_definition,
-            )
-            .is_err());
-        assert!(resolver
-            .consume_one_use_provisioning_request(
-                &definition.profile.provisioner_credential_reference,
-                &definition,
-            )
-            .is_err());
+        assert!(
+            resolver
+                .consume_one_use_provisioning_request(
+                    &definition.profile.provisioner_credential_reference,
+                    &wrong_definition,
+                )
+                .is_err()
+        );
+        assert!(
+            resolver
+                .consume_one_use_provisioning_request(
+                    &definition.profile.provisioner_credential_reference,
+                    &definition,
+                )
+                .is_err()
+        );
         let _ = fs::remove_dir_all(root);
     }
 
@@ -1571,14 +1596,17 @@ mod tests {
             .find(|args| args.iter().any(|arg| arg == "put-object"))
             .unwrap();
         assert!(put.windows(2).any(|args| args == ["--if-none-match", "*"]));
-        assert!(put
-            .iter()
-            .any(|arg| arg.contains("local_trusted_administrator_non_shortenable")));
+        assert!(
+            put.iter()
+                .any(|arg| arg.contains("local_trusted_administrator_non_shortenable"))
+        );
         assert!(put.iter().all(|arg| !arg.starts_with("--object-lock-")));
         assert!(put.iter().all(|arg| arg != "--delete" && arg != "--owner"));
-        assert!(calls
-            .iter()
-            .any(|args| args.iter().any(|arg| arg == "get-object")));
+        assert!(
+            calls
+                .iter()
+                .any(|args| args.iter().any(|arg| arg == "get-object"))
+        );
         let _ = fs::remove_dir_all(root);
     }
 
@@ -1745,12 +1773,16 @@ mod tests {
             .validate_for(&request, "2026-09-05T10:00:00Z")
             .unwrap();
         let calls = runner.calls.lock().unwrap();
-        assert!(calls
-            .iter()
-            .any(|args| args.windows(2).any(|args| args == ["bucket", "create"])));
-        assert!(calls
-            .iter()
-            .all(|args| !args.iter().any(|arg| arg == "--owner")));
+        assert!(
+            calls
+                .iter()
+                .any(|args| args.windows(2).any(|args| args == ["bucket", "create"]))
+        );
+        assert!(
+            calls
+                .iter()
+                .all(|args| !args.iter().any(|arg| arg == "--owner"))
+        );
     }
 
     #[test]

@@ -8,8 +8,8 @@
 //! authorised attended deactivation transaction is introduced; this source
 //! release exposes no CLI or ordinary API removal path.
 
-use super::config::{DaemonCustodyRuntimeConfig, DEFAULT_DAEMON_STATE_DIR};
-use chrono::{DateTime, Utc};
+use super::config::{DEFAULT_DAEMON_STATE_DIR, DaemonCustodyRuntimeConfig};
+use crate::timestamp::parse_rfc3339;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
@@ -240,10 +240,9 @@ fn verify_active_marker(marker: &CustodyActivationMarkerV1) -> Result<(), String
 }
 
 fn validate_timestamp(field: &str, value: &str) -> Result<(), String> {
-    let _ = DateTime::parse_from_rfc3339(value)
-        .map_err(|error| format!("{field} must be RFC3339: {error}"))?
-        .with_timezone(&Utc);
-    Ok(())
+    parse_rfc3339(value)
+        .map(|_| ())
+        .map_err(|error| format!("{field} must be RFC3339: {error}"))
 }
 
 fn ensure_marker_parent(parent: &Path) -> Result<(), String> {
@@ -332,12 +331,14 @@ mod tests {
             marker
         );
         config.custody.endpoint = "http://127.0.0.1:3902".to_string();
-        assert!(ensure_custody_activation_marker_at(
-            &marker_path,
-            &config.custody,
-            "2026-09-05T12:02:00Z",
-        )
-        .is_err());
+        assert!(
+            ensure_custody_activation_marker_at(
+                &marker_path,
+                &config.custody,
+                "2026-09-05T12:02:00Z",
+            )
+            .is_err()
+        );
         let _ = fs::remove_dir_all(marker_path.ancestors().nth(2).expect("temp root"));
     }
 
