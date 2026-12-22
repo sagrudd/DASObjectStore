@@ -3,7 +3,7 @@ set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "$repo_root/packaging/package-provenance.sh"; das_package_provenance_init "$repo_root"
-source "$repo_root/packaging/pinned-mnemosyne-package-sources.sh"; das_package_configure_pinned_mnemosyne_sources "$repo_root"
+source "$repo_root/packaging/pinned-mnemosyne-package-sources.sh"
 source "$repo_root/packaging/cargo-target-dir.sh"
 source "$repo_root/packaging/custody-review-assets.sh"
 package_name="dasobjectstore"
@@ -100,8 +100,12 @@ case "$source_version" in
     das_rpm_coordinate "$(/usr/bin/rpm --eval '%{?dist}')"
     das_require_prerelease_architecture "$(uname -m)" "$(/usr/bin/rpm --eval '%{_target_cpu}')"
     das_check_prerelease_source_identity
+    das_package_configure_ordinary_rpm_sources "$repo_root"
     ;;
-  *) das_rpm_coordinate '' ;;
+  *)
+    das_package_configure_pinned_mnemosyne_sources "$repo_root"
+    das_rpm_coordinate ''
+    ;;
 esac
 
 if ! command -v rpmbuild >/dev/null 2>&1; then

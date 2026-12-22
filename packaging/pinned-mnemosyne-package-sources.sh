@@ -76,6 +76,40 @@ das_package_configure_pinned_mnemosyne_sources() {
   export DAS_PACKAGE_THESAUROPHYLAX_REVISION="$thesaurophylax_revision"
 }
 
+# Only the ordinary appliance RPM calls this after its native coordinate gate.
+# Terraform remains the selector and holds the exclusive witness workspace.
+das_package_configure_ordinary_rpm_sources() {
+  local repo_root="$1" workspace_root pins name status
+  local prosopikon_revision pistis_revision proxenos_version proxenos_revision
+  local thesaurophylax_version thesaurophylax_revision
+  workspace_root="$(cd "$repo_root/.." && pwd)" || return 1
+  if ! git -C "$repo_root" diff HEAD --quiet -- Cargo.toml Cargo.lock; then
+    printf >&2 'DAS ordinary RPM requires the selected committed manifest and standalone lock.\n'
+    return 1
+  fi
+  pins="$(/usr/bin/python3 -I "$repo_root/packaging/ordinary-rpm-witness-pins.py" "$repo_root")" || return 1
+  read -r prosopikon_revision pistis_revision proxenos_version proxenos_revision \
+    thesaurophylax_version thesaurophylax_revision <<<"$pins"
+  for name in prosopikon pistis proxenos thesaurophylax; do
+    status="$(git -c safe.directory="$workspace_root/$name" -C "$workspace_root/$name" status --porcelain)" || return 1
+    if [[ -n "$status" ]]; then
+      printf >&2 'DAS ordinary RPM requires a clean staged %s checkout.\n' "$name"
+      return 1
+    fi
+  done
+  das_require_clean_pinned_checkout "$workspace_root/prosopikon" "$prosopikon_revision" "Prosopikon" || return 1
+  das_require_clean_pinned_checkout "$workspace_root/pistis" "$pistis_revision" "Pistis" || return 1
+  das_require_clean_pinned_checkout "$workspace_root/proxenos" "$proxenos_revision" "Proxenos" || return 1
+  das_require_clean_pinned_checkout "$workspace_root/thesaurophylax" "$thesaurophylax_revision" "Thesaurophylax" || return 1
+  das_require_locked_git_package "$repo_root/Cargo.lock" "proxenos" "$proxenos_version" "$proxenos_revision" "Proxenos" || return 1
+  das_require_locked_thesaurophylax_closure "$repo_root/Cargo.lock" "$thesaurophylax_version" \
+    "$thesaurophylax_revision" "$thesaurophylax_revision" || return 1
+  export DAS_PACKAGE_PROSOPIKON_REVISION="$prosopikon_revision"
+  export DAS_PACKAGE_PISTIS_REVISION="$pistis_revision"
+  export DAS_PACKAGE_PROXENOS_REVISION="$proxenos_revision"
+  export DAS_PACKAGE_THESAUROPHYLAX_REVISION="$thesaurophylax_revision"
+}
+
 das_require_locked_git_package() {
   local lockfile="$1" package_name="$2" expected_version="$3" expected_revision="$4" label="$5"
   local expected_source actual_records
