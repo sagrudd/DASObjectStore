@@ -46,14 +46,20 @@ cpu="$(cpu_name | first_line)"
 memory_bytes="$(memory_bytes | first_line)"
 docker_version="$(value_or_unknown docker docker --version | first_line)"
 compose_version="$(value_or_unknown docker docker compose version | first_line)"
-aws_version="$(value_or_unknown aws aws --version | first_line)"
-aws_backend="local aws"
-if [ "$aws_version" = "unknown" ]; then
-  if command -v docker >/dev/null 2>&1; then
-    aws_backend="container: ${DASOBJECTSTORE_AWS_CLI_IMAGE:-amazon/aws-cli:2}"
-  else
-    aws_backend="unavailable"
+# The workload chooses the local executable by presence, not by version output.
+aws_version="unknown"
+if command -v aws >/dev/null 2>&1; then
+  aws_backend="local aws"
+  if version_output="$(aws --version 2>&1)"; then
+    version_line="$(printf '%s\n' "$version_output" | sed -n '/^aws-cli\//{p;q;}')"
+    if [ -n "$version_line" ]; then
+      aws_version="$version_line"
+    fi
   fi
+elif command -v docker >/dev/null 2>&1; then
+  aws_backend="container: ${DASOBJECTSTORE_AWS_CLI_IMAGE:-amazon/aws-cli:2}"
+else
+  aws_backend="unavailable"
 fi
 hash_tool="unknown"
 
