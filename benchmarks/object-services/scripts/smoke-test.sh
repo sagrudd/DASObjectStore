@@ -3,7 +3,10 @@ set -eu
 
 script_dir="$(dirname "$0")"
 
-sh -n "$script_dir"/*.sh "$script_dir"/../workloads/*.sh
+# sh takes a single script; subsequent arguments are not parsed as files.
+for shell_file in "$script_dir"/*.sh "$script_dir"/../workloads/*.sh; do
+  sh -n "$shell_file"
+done
 
 provider_tmpdir="$(mktemp -d)"
 
