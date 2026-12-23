@@ -29,3 +29,16 @@ expected_report_path() {
       ;;
   esac
 }
+
+report_input_size() {
+  [ -f "$1" ] && [ -r "$1" ] && [ -s "$1" ] || return 1
+  report_bytes="$(wc -c < "$1")" || return 1
+  report_bytes="$(printf '%s' "$report_bytes" | tr -d ' ')" || return 1
+  case "$report_bytes" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  case "$report_bytes" in
+    *[1-9]*) printf '%s\n' "$report_bytes" ;;
+    *) return 1 ;;
+  esac
+}

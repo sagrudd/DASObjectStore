@@ -6,10 +6,6 @@ script_dir="$(dirname "$0")"
 
 . "$script_dir/matrix.sh"
 
-file_size() {
-  wc -c < "$1" | tr -d ' '
-}
-
 echo "# Object Service Benchmark Input Index"
 echo
 echo "Output root: \`$output_root\`"
@@ -20,9 +16,8 @@ echo "| --- | --- | --- | ---: | --- |"
 for provider in $providers; do
   for workload in $workloads; do
     report_path="$(expected_report_path "$output_root" "$provider" "$workload")"
-    if [ -s "$report_path" ]; then
+    if bytes="$(report_input_size "$report_path")"; then
       status="present"
-      bytes="$(file_size "$report_path")"
     else
       status="missing"
       bytes="0"

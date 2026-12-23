@@ -11,7 +11,7 @@ missing=0
 for provider in $providers; do
   for workload in $workloads; do
     report_path="$(expected_report_path "$output_root" "$provider" "$workload")"
-    if [ ! -s "$report_path" ]; then
+    if ! report_input_size "$report_path" >/dev/null; then
       echo "missing benchmark report: $report_path" >&2
       missing=$((missing + 1))
     fi
