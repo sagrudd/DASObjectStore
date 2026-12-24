@@ -2,23 +2,107 @@
 use super::*;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 use crate::api::RemoteUploadObjectStoreResponse;
+#[cfg(target_arch = "wasm32")]
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PreviewRoute {
+    api_path: String,
+    store_id: String,
+    generation: u64,
+    alive: bool,
+}
+
+impl PreviewRoute {
+    fn new(api_path: String, store_id: String) -> Self {
+        Self {
+            api_path,
+            store_id,
+            generation: 0,
+            alive: true,
+        }
+    }
+
+    fn observe(&mut self, api_path: &str, store_id: &str) -> Self {
+        if self.api_path != api_path || self.store_id != store_id {
+            self.generation = self
+                .generation
+                .checked_add(1)
+                .expect("preview route generation");
+            self.api_path = api_path.to_owned();
+            self.store_id = store_id.to_owned();
+        }
+        self.clone()
+    }
+
+    fn deactivate(&mut self) {
+        self.alive = false;
+    }
+
+    fn is_current(&self, observed: &Self) -> bool {
+        self.alive && self == observed
+    }
+}
+
+pub(super) struct PreviewValue<T> {
+    route: PreviewRoute,
+    value: T,
+}
+
+impl<T> PreviewValue<T> {
+    fn current(&self, active: &PreviewRoute) -> Option<&T> {
+        active.is_current(&self.route).then_some(&self.value)
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(super) type PreviewSelections =
+    UseStateHandle<Option<PreviewValue<Vec<RemoteUploadSelectedFile>>>>;
+#[cfg(target_arch = "wasm32")]
+pub(super) type ActivePreviewRoute = Rc<RefCell<PreviewRoute>>;
 
 #[cfg(target_arch = "wasm32")]
 #[function_component(RemoteUploadPage)]
 pub fn remote_upload_page(props: &RemoteUploadPageProps) -> Html {
     let api_path =
         super::remote_upload_workspace_api_path(&props.api_base_path, &props.target_store_id);
-    let remote_upload_state = use_state(|| ApiLoadState::<RemoteUploadWorkspaceResponse>::Loading);
-    let selected_files = use_state(Vec::<RemoteUploadSelectedFile>::new);
+    let active_route =
+        use_mut_ref(|| PreviewRoute::new(api_path.clone(), props.target_store_id.clone()));
+    // Bind the generation at render before an older completion can set
+    // state; returning to an earlier store is a new route observation.
+    let route = active_route
+        .borrow_mut()
+        .observe(&api_path, &props.target_store_id);
+    let remote_upload_state =
+        use_state(|| None::<PreviewValue<ApiLoadState<RemoteUploadWorkspaceResponse>>>);
+    let selected_files = use_state(|| None::<PreviewValue<Vec<RemoteUploadSelectedFile>>>);
 
     {
-        let api_path = api_path.clone();
+        let active_route = active_route.clone();
+        // The shared route also represents this component lifetime. A
+        // retained callback must not update state after an unmount, even
+        // when its captured route is still the final observed generation.
+        use_effect_with((), move |_| move || active_route.borrow_mut().deactivate());
+    }
+
+    {
+        let active_route = active_route.clone();
         let remote_upload_state = remote_upload_state.clone();
-        use_effect_with(api_path.clone(), move |path| {
-            let path = path.clone();
+        let selected_files = selected_files.clone();
+        use_effect_with(route.clone(), move |observed| {
+            let observed = observed.clone();
+            // Discard prior browser metadata rather than retarget it.
+            if active_route.borrow().is_current(&observed) {
+                selected_files.set(None);
+            }
+            let mounted = Rc::new(Cell::new(true));
+            let pending = mounted.clone();
             wasm_bindgen_futures::spawn_local(async move {
-                remote_upload_state.set(page_load_state_from_result(
-                    crate::api::get_remote_upload_workspace(&path).await,
+                let value = page_load_state_from_result(
+                    crate::api::get_remote_upload_workspace(&observed.api_path).await,
                     |view| {
                         view.stores.is_empty().then(|| {
                             view.warnings
@@ -29,11 +113,21 @@ pub fn remote_upload_page(props: &RemoteUploadPageProps) -> Html {
                                 })
                         })
                     },
-                ));
+                );
+                if pending.get() && active_route.borrow().is_current(&observed) {
+                    remote_upload_state.set(Some(PreviewValue {
+                        route: observed,
+                        value,
+                    }));
+                }
             });
-            || ()
+            move || mounted.set(false)
         });
     }
+
+    let current_workspace = (&*remote_upload_state)
+        .as_ref()
+        .and_then(|value| value.current(&route));
 
     html! {
         <section class="dos-page" data-page="remote-upload" data-api-route={api_path}>
@@ -42,7 +136,12 @@ pub fn remote_upload_page(props: &RemoteUploadPageProps) -> Html {
                 title="Remote Upload"
                 summary="Browser-approved ObjectStore selection for paired remote upload agents."
             />
-            { render_remote_upload_state(&remote_upload_state, &props.target_store_id, selected_files) }
+            { render_remote_upload_state(
+                current_workspace.unwrap_or(&ApiLoadState::Loading),
+                &route,
+                active_route,
+                selected_files,
+            ) }
         </section>
     }
 }
@@ -50,8 +149,9 @@ pub fn remote_upload_page(props: &RemoteUploadPageProps) -> Html {
 #[cfg(target_arch = "wasm32")]
 pub(super) fn render_remote_upload_state(
     state: &ApiLoadState<RemoteUploadWorkspaceResponse>,
-    target_store_id: &str,
-    selected_files: UseStateHandle<Vec<RemoteUploadSelectedFile>>,
+    route: &PreviewRoute,
+    active_route: ActivePreviewRoute,
+    selected_files: PreviewSelections,
 ) -> Html {
     match state {
         ApiLoadState::Loading => render_remote_upload_state_message(
@@ -60,7 +160,7 @@ pub(super) fn render_remote_upload_state(
             "The Web console is requesting accessible ObjectStores and writer readiness.",
         ),
         ApiLoadState::Success(view) | ApiLoadState::StaleData { value: view, .. } => {
-            render_remote_upload_workspace(view, target_store_id, selected_files)
+            render_remote_upload_workspace(view, route, active_route, selected_files)
         }
         ApiLoadState::Empty(message) => {
             render_remote_upload_state_message("Inventory", "No remote uploads available", message)
@@ -81,15 +181,16 @@ pub(super) fn render_remote_upload_state(
 #[cfg(target_arch = "wasm32")]
 pub(super) fn render_remote_upload_workspace(
     view: &RemoteUploadWorkspaceResponse,
-    target_store_id: &str,
-    selected_files: UseStateHandle<Vec<RemoteUploadSelectedFile>>,
+    route: &PreviewRoute,
+    active_route: ActivePreviewRoute,
+    selected_files: PreviewSelections,
 ) -> Html {
     let ready_count = view
         .stores
         .iter()
         .filter(|store| store.upload_allowed)
         .count();
-    let selected_target = selected_writable_store(&view.stores, target_store_id);
+    let selected_target = selected_writable_store(&view.stores, &route.store_id);
     let heading = selected_target
         .map(|store| format!("Upload to {}", store.display_name))
         .unwrap_or_else(|| "No writable ObjectStore selected".to_string());
@@ -106,7 +207,7 @@ pub(super) fn render_remote_upload_workspace(
             </section>
             { for view.warnings.iter().map(render_remote_upload_warning) }
             { for view.stores.iter().map(render_remote_upload_store_card) }
-            { render_remote_upload_selection_panel(view, selected_target, selected_files) }
+            { render_remote_upload_selection_panel(view, selected_target, route, active_route, selected_files) }
         </div>
     }
 }
@@ -124,26 +225,49 @@ fn selected_writable_store<'a>(
 pub(super) fn render_remote_upload_selection_panel(
     view: &RemoteUploadWorkspaceResponse,
     selected_target: Option<&RemoteUploadObjectStoreResponse>,
-    selected_files: UseStateHandle<Vec<RemoteUploadSelectedFile>>,
+    route: &PreviewRoute,
+    active_route: ActivePreviewRoute,
+    selected_files: PreviewSelections,
 ) -> Html {
-    let summary = RemoteUploadSelectionSummary::from_files(&selected_files);
+    let current_files = (&*selected_files)
+        .as_ref()
+        .and_then(|selection| selection.current(route))
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let summary = RemoteUploadSelectionSummary::from_files(current_files);
     let ready_for_handoff = selected_target.is_some() && summary.file_count > 0;
     let on_file_input = {
         let selected_files = selected_files.clone();
+        let active_route = active_route.clone();
+        let route = route.clone();
         Callback::from(move |event: Event| {
+            if !active_route.borrow().is_current(&route) {
+                return;
+            }
             let input: HtmlInputElement = event.target_unchecked_into();
             if let Some(files) = input.files() {
-                selected_files.set(remote_upload_selected_files_from_list(files));
+                selected_files.set(Some(PreviewValue {
+                    route: route.clone(),
+                    value: remote_upload_selected_files_from_list(files),
+                }));
             }
         })
     };
     let on_drop = {
         let selected_files = selected_files.clone();
+        let active_route = active_route.clone();
+        let route = route.clone();
         Callback::from(move |event: DragEvent| {
             event.prevent_default();
+            if !active_route.borrow().is_current(&route) {
+                return;
+            }
             if let Some(data_transfer) = event.data_transfer() {
                 if let Some(files) = data_transfer.files() {
-                    selected_files.set(remote_upload_selected_files_from_list(files));
+                    selected_files.set(Some(PreviewValue {
+                        route: route.clone(),
+                        value: remote_upload_selected_files_from_list(files),
+                    }));
                 }
             }
         })
@@ -151,7 +275,12 @@ pub(super) fn render_remote_upload_selection_panel(
     let on_drag_over = Callback::from(|event: DragEvent| event.prevent_default());
     let on_clear = {
         let selected_files = selected_files.clone();
-        Callback::from(move |_| selected_files.set(Vec::new()))
+        let route = route.clone();
+        Callback::from(move |_| {
+            if active_route.borrow().is_current(&route) {
+                selected_files.set(None);
+            }
+        })
     };
 
     html! {
@@ -166,7 +295,7 @@ pub(super) fn render_remote_upload_selection_panel(
             <div class="dos-remote-upload-grid">
                 { render_remote_upload_target_context(selected_target, &view.ingress_policy) }
                 { if selected_target.is_some() { html! {
-                    <label class="dos-remote-upload-dropzone" ondrop={on_drop} ondragover={on_drag_over}>
+                    <label key={route.generation.to_string()} class="dos-remote-upload-dropzone" ondrop={on_drop} ondragover={on_drag_over}>
                         <strong>{ "Drop files or folders here" }</strong>
                         <span>{ "The browser records local metadata only; bytes transfer through the paired dasobjectstore-remote agent after confirmation." }</span>
                         <input
@@ -360,6 +489,67 @@ mod target_selection_tests {
             selected_writable_store(&stores, "second").map(|store| store.store_id.as_str()),
             Some("second")
         );
+    }
+
+    #[test]
+    fn route_change_rejects_old_preview_and_late_response_even_after_return() {
+        let mut active = PreviewRoute::new("/api/remote?a".into(), "a".into());
+        let first = active.clone();
+        let files = PreviewValue {
+            route: first.clone(),
+            value: vec!["previous-local-file"],
+        };
+        let reply = PreviewValue {
+            route: first,
+            value: "old-workspace",
+        };
+
+        let b = active.observe("/api/remote?b", "b");
+        assert!(files.current(&b).is_none());
+        assert!(reply.current(&b).is_none());
+        assert!(!active.is_current(&files.route));
+
+        let later_a = active.observe("/api/remote?a", "a");
+        assert!(files.current(&later_a).is_none());
+        assert!(reply.current(&later_a).is_none());
+        assert!(!active.is_current(&reply.route));
+    }
+
+    #[test]
+    fn same_explicit_route_keeps_only_current_generation_preview() {
+        let mut active = PreviewRoute::new("/api/remote?a".into(), "a".into());
+        let observed = active.clone();
+        let current = PreviewValue {
+            route: observed.clone(),
+            value: "current",
+        };
+        assert_eq!(active.observe("/api/remote?a", "a"), observed);
+        assert_eq!(current.current(&active), Some(&"current"));
+        let changed_endpoint = active.observe("/new-api/remote?a", "a");
+        assert!(current.current(&changed_endpoint).is_none());
+    }
+
+    #[test]
+    fn unmounted_lifetime_rejects_former_current_callbacks_and_replies() {
+        let mut active = PreviewRoute::new("/api/remote?a".into(), "a".into());
+        let observed = active.clone();
+        let preview = PreviewValue {
+            route: observed.clone(),
+            value: "formerly-current",
+        };
+        assert!(active.is_current(&observed));
+        assert_eq!(preview.current(&active), Some(&"formerly-current"));
+
+        active.deactivate();
+        assert_eq!(active.generation, observed.generation);
+        assert_eq!(active.store_id, observed.store_id);
+        assert!(!active.is_current(&observed));
+        assert!(preview.current(&active).is_none());
+
+        // Observing again cannot revive the former component's shared state.
+        let inactive = active.observe("/api/remote?a", "a");
+        assert!(!active.is_current(&inactive));
+        assert!(!active.is_current(&observed));
     }
 
     #[test]
