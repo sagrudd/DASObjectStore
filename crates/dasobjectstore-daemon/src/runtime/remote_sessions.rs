@@ -1,12 +1,12 @@
 use crate::api::{
-    RemoteEasyconnectAuthProvider, RemoteEasyconnectControlAuthorization,
-    RemoteEasyconnectControlOperation, RemoteEasyconnectObjectStoreGrant,
-    RemoteEasyconnectSessionCredentials,
+    RemoteEasyconnectApprovalContext, RemoteEasyconnectAuthProvider,
+    RemoteEasyconnectControlAuthorization, RemoteEasyconnectControlOperation,
+    RemoteEasyconnectObjectStoreGrant, RemoteEasyconnectSessionCredentials,
 };
 use crate::auth::DaemonLocalActor;
 use authority_lifetime::{
-    ensure_renewal_within_originating_authority, ensure_session_usable,
-    validate_originating_authority_lifetime,
+    canonical_utc_seconds, ensure_renewal_within_originating_authority, ensure_session_usable,
+    validate_originating_authority_lifetime, validate_session_timestamps, validate_session_window,
 };
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -165,9 +165,7 @@ impl RemoteEasyconnectPairedSessionRecord {
         validate_originating_authority_lifetime(self)?;
         require_non_blank("correlation_id", &self.correlation_id)?;
         require_non_blank("audit_identity", &self.audit_identity)?;
-        require_non_blank("issued_at_utc", &self.issued_at_utc)?;
-        require_non_blank("expires_at_utc", &self.expires_at_utc)?;
-        require_non_blank("renew_after_utc", &self.renew_after_utc)?;
+        validate_session_timestamps(self)?;
         require_non_blank("renewal_token", &self.renewal_token)?;
         require_non_blank("credentials.access_key_id", &self.credentials.access_key_id)?;
         require_non_blank(
@@ -196,14 +194,55 @@ impl RemoteEasyconnectPairedSessionRecord {
                 }
             })?;
         }
-        if self
-            .revoked_at_utc
-            .as_deref()
-            .is_some_and(|value| value.trim().is_empty())
+        Ok(())
+    }
+
+    /// A session persisted before pairing consumption may be returned only for
+    /// the identical still-live approval. It is never a new grant or renewal.
+    pub(crate) fn validate_prepared_exchange(
+        &self,
+        pairing_id: &str,
+        pairing_created_at_utc: &str,
+        approval: &RemoteEasyconnectApprovalContext,
+        now_utc: &str,
+        latest_expiry_utc: &str,
+        requested_lifetime_seconds: u64,
+    ) -> Result<(), RemoteEasyconnectPairedSessionStoreError> {
+        self.validate()?;
+        ensure_session_usable(self, now_utc)?;
+
+        let originating_expiry = (approval.auth_provider == RemoteEasyconnectAuthProvider::Pistis)
+            .then_some(approval.host_session_expires_at_utc.as_str());
+        if self.pairing_id != pairing_id
+            || self.authority_id != approval.authority_id
+            || self.principal_id != approval.principal_id
+            || self.authority_session_id != approval.session_id
+            || self.auth_provider != approval.auth_provider
+            || self.originating_authority_expires_at_utc.as_deref() != originating_expiry
+            || self.correlation_id != approval.correlation_id
+            || self.audit_identity != approval.audit_identity
+            || self.object_stores != approval.allowed_object_stores
         {
-            return Err(RemoteEasyconnectPairedSessionStoreError::BlankField {
-                field: "revoked_at_utc",
-            });
+            return Err(RemoteEasyconnectPairedSessionStoreError::PreparedPairingMismatch);
+        }
+
+        // A retry can observe a later clock, but cannot return an expired
+        // session, future issue time, or lifetime exceeding either the current
+        // bound or the original requested duration from its first issue time.
+        let (issued, expires) = validate_session_timestamps(self)?;
+        let created = canonical_utc_seconds("pairing_created_at_utc", pairing_created_at_utc)?;
+        let now = canonical_utc_seconds("now_utc", now_utc)?;
+        let latest = canonical_utc_seconds("latest_expiry_utc", latest_expiry_utc)?;
+        if !(created <= issued
+            && issued <= now
+            && now < expires
+            && expires <= latest
+            && expires
+                .checked_sub(issued)
+                .and_then(|duration| u64::try_from(duration).ok())
+                .is_some_and(|duration| duration <= requested_lifetime_seconds))
+        {
+            return Err(RemoteEasyconnectPairedSessionStoreError::PreparedPairingMismatch);
         }
         Ok(())
     }
@@ -316,7 +355,7 @@ impl RemoteEasyconnectPairedSessionStore for FileBackedRemoteEasyconnectPairedSe
         revoked_at_utc: &str,
     ) -> Result<bool, RemoteEasyconnectPairedSessionStoreError> {
         require_non_blank("session_id", session_id)?;
-        require_non_blank("revoked_at_utc", revoked_at_utc)?;
+        canonical_utc_seconds("revoked_at_utc", revoked_at_utc)?;
         let _guard = self
             .lock
             .lock()
@@ -337,9 +376,12 @@ impl RemoteEasyconnectPairedSessionStore for FileBackedRemoteEasyconnectPairedSe
     {
         require_non_blank("session_id", &request.session_id)?;
         require_non_blank("renewal_token", &request.renewal_token)?;
-        require_non_blank("renewed_at_utc", &request.renewed_at_utc)?;
-        require_non_blank("expires_at_utc", &request.expires_at_utc)?;
-        require_non_blank("renew_after_utc", &request.renew_after_utc)?;
+        canonical_utc_seconds("renewed_at_utc", &request.renewed_at_utc)?;
+        validate_session_window(
+            &request.renewed_at_utc,
+            &request.expires_at_utc,
+            &request.renew_after_utc,
+        )?;
         require_non_blank("rotated_renewal_token", &request.rotated_renewal_token)?;
         require_non_blank(
             "rotated_credentials.access_key_id",
@@ -375,7 +417,9 @@ impl RemoteEasyconnectPairedSessionStore for FileBackedRemoteEasyconnectPairedSe
                 },
             );
         }
-        if request.renewed_at_utc.as_str() < session.renew_after_utc.as_str() {
+        if canonical_utc_seconds("renewed_at_utc", &request.renewed_at_utc)?
+            < canonical_utc_seconds("renew_after_utc", &session.renew_after_utc)?
+        {
             return Err(
                 RemoteEasyconnectPairedSessionStoreError::SessionNotRenewable {
                     session_id: request.session_id,
@@ -403,7 +447,7 @@ impl RemoteEasyconnectPairedSessionStore for FileBackedRemoteEasyconnectPairedSe
     ) -> Result<RemoteEasyconnectObjectStoreGrant, RemoteEasyconnectPairedSessionStoreError> {
         require_non_blank("session_id", session_id)?;
         require_non_blank("object_store", object_store)?;
-        require_non_blank("now_utc", now_utc)?;
+        canonical_utc_seconds("now_utc", now_utc)?;
         let _guard = self
             .lock
             .lock()
@@ -457,7 +501,7 @@ impl RemoteEasyconnectPairedSessionStore for FileBackedRemoteEasyconnectPairedSe
         require_non_blank("session_id", session_id)?;
         require_non_blank("renewal_token", renewal_token)?;
         require_non_blank("object_store", object_store)?;
-        require_non_blank("now_utc", now_utc)?;
+        canonical_utc_seconds("now_utc", now_utc)?;
         let _guard = self
             .lock
             .lock()
@@ -504,7 +548,7 @@ impl RemoteEasyconnectPairedSessionStore for FileBackedRemoteEasyconnectPairedSe
         &self,
         now_utc: &str,
     ) -> Result<Vec<RemoteEasyconnectS3Credential>, RemoteEasyconnectPairedSessionStoreError> {
-        require_non_blank("now_utc", now_utc)?;
+        canonical_utc_seconds("now_utc", now_utc)?;
         let _guard = self
             .lock
             .lock()
@@ -548,7 +592,7 @@ impl RemoteEasyconnectPairedSessionStore for FileBackedRemoteEasyconnectPairedSe
         require_non_blank("access_key_id", access_key_id)?;
         require_non_blank("session_token", session_token)?;
         require_non_blank("object_store", object_store)?;
-        require_non_blank("now_utc", now_utc)?;
+        canonical_utc_seconds("now_utc", now_utc)?;
         validate_control_prefix(requested_prefix)?;
         let _guard = self
             .lock
@@ -695,6 +739,7 @@ pub enum RemoteEasyconnectPairedSessionStoreError {
     InvalidTimestamp {
         field: &'static str,
     },
+    InvalidTimestampOrder,
     Io {
         path: PathBuf,
         message: String,
@@ -710,6 +755,8 @@ pub enum RemoteEasyconnectPairedSessionStoreError {
         session_id: String,
     },
     PrincipalMismatch,
+    /// Deliberately excludes credentials and approval metadata from errors.
+    PreparedPairingMismatch,
     SessionRevoked {
         session_id: String,
         revoked_at_utc: String,
@@ -768,6 +815,9 @@ impl std::fmt::Display for RemoteEasyconnectPairedSessionStoreError {
             Self::InvalidTimestamp { field } => {
                 write!(formatter, "{field} must be a canonical UTC timestamp")
             }
+            Self::InvalidTimestampOrder => {
+                formatter.write_str("paired session issue, renewal, expiry or observation times are inconsistent")
+            }
             Self::Io { path, message } => {
                 write!(formatter, "{} IO failed: {message}", path.display())
             }
@@ -785,6 +835,9 @@ impl std::fmt::Display for RemoteEasyconnectPairedSessionStoreError {
             }
             Self::PrincipalMismatch => {
                 formatter.write_str("paired session principal projections must match")
+            }
+            Self::PreparedPairingMismatch => {
+                formatter.write_str("prepared EasyConnect session does not match the current approval and lifetime")
             }
             Self::SessionRevoked {
                 session_id,
@@ -1004,9 +1057,10 @@ fn secure_eq(expected: &str, presented: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        remote_easyconnect_session_store_path, FileBackedRemoteEasyconnectPairedSessionStore,
-        RemoteEasyconnectPairedSessionRecord, RemoteEasyconnectPairedSessionRenewalRequest,
-        RemoteEasyconnectPairedSessionStore, RemoteEasyconnectPairedSessionStoreError,
+        remote_easyconnect_session_store_path, write_store,
+        FileBackedRemoteEasyconnectPairedSessionStore, RemoteEasyconnectPairedSessionRecord,
+        RemoteEasyconnectPairedSessionRenewalRequest, RemoteEasyconnectPairedSessionStore,
+        RemoteEasyconnectPairedSessionStoreError, RemoteEasyconnectPairedSessionStoreFile,
         REMOTE_EASYCONNECT_SESSION_SCHEMA,
     };
     use crate::api::{
@@ -1017,6 +1071,211 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
+
+    #[test]
+    fn prepared_exchange_requires_the_exact_live_approval() {
+        let mut prepared = session("prepared");
+        prepared.object_stores.truncate(1);
+        prepared.auth_provider = RemoteEasyconnectAuthProvider::Pistis;
+        prepared.audit_identity = "pistis:stephen".into();
+        prepared.originating_authority_expires_at_utc = Some("2026-07-10T01:00:00Z".into());
+        let context = crate::api::RemoteEasyconnectApprovalContext {
+            authority_id: prepared.authority_id.clone(),
+            principal_id: prepared.principal_id.clone(),
+            session_id: prepared.authority_session_id.clone(),
+            auth_provider: prepared.auth_provider,
+            allowed_object_stores: prepared.object_stores.clone(),
+            host_session_expires_at_utc: "2026-07-10T01:00:00Z".into(),
+            correlation_id: prepared.correlation_id.clone(),
+            audit_identity: prepared.audit_identity.clone(),
+        };
+        let check = |record: &RemoteEasyconnectPairedSessionRecord| {
+            record.validate_prepared_exchange(
+                &prepared.pairing_id,
+                "2026-07-09T16:10:00Z",
+                &context,
+                "2026-07-09T16:11:00Z",
+                "2026-07-10T00:11:00Z",
+                8 * 60 * 60,
+            )
+        };
+        assert!(check(&prepared).is_ok());
+        for drift in [
+            "pairing",
+            "store",
+            "bucket",
+            "prefix",
+            "missing-grant",
+            "denied-write",
+            "principal",
+            "authority",
+            "authority-session",
+            "correlation",
+            "audit",
+            "host-expiry",
+            "revoked",
+            "expired",
+            "future-issue",
+            "before-pairing",
+            "overlong-expiry",
+            "retry-extended-expiry",
+            "wrong-provider",
+            "renew-before-issue",
+        ] {
+            let mut wrong = prepared.clone();
+            match drift {
+                "pairing" => wrong.pairing_id = "other-pairing".into(),
+                "store" => wrong.object_stores[0].object_store = "other-store".into(),
+                "bucket" => wrong.object_stores[0].bucket = "other-bucket".into(),
+                "prefix" => wrong.object_stores[0].allowed_prefixes = vec!["other/".into()],
+                "missing-grant" => wrong.object_stores.clear(),
+                "denied-write" => {
+                    wrong.object_stores[0].can_write = false;
+                    wrong.object_stores[0].control_operations =
+                        crate::api::remote_easyconnect_control_operations(false);
+                }
+                "principal" => {
+                    wrong.principal_id = "other-principal".into();
+                    wrong.approved_actor = wrong.principal_id.clone();
+                }
+                "authority" => wrong.authority_id = "other-authority".into(),
+                "authority-session" => wrong.authority_session_id = "other-session".into(),
+                "correlation" => wrong.correlation_id = "other-correlation".into(),
+                "audit" => wrong.audit_identity = "other-audit".into(),
+                "host-expiry" => {
+                    wrong.originating_authority_expires_at_utc = Some("2026-07-10T01:01:00Z".into())
+                }
+                "revoked" => wrong.revoked_at_utc = Some("2026-07-09T16:10:59Z".into()),
+                "expired" => {
+                    wrong.expires_at_utc = "2026-07-09T16:11:00Z".into();
+                    wrong.renew_after_utc = "2026-07-09T16:10:30Z".into();
+                }
+                "future-issue" => wrong.issued_at_utc = "2026-07-09T16:12:00Z".into(),
+                "before-pairing" => wrong.issued_at_utc = "2026-07-09T16:09:59Z".into(),
+                "overlong-expiry" => wrong.expires_at_utc = "2026-07-10T00:12:00Z".into(),
+                "retry-extended-expiry" => wrong.expires_at_utc = "2026-07-10T00:10:30Z".into(),
+                "wrong-provider" => {
+                    wrong.auth_provider = RemoteEasyconnectAuthProvider::StandaloneLocalUser;
+                    wrong.originating_authority_expires_at_utc = None;
+                }
+                "renew-before-issue" => wrong.renew_after_utc = "2026-07-09T16:09:59Z".into(),
+                _ => unreachable!(),
+            }
+            assert!(
+                check(&wrong).is_err(),
+                "{drift} recovered a different or inactive session"
+            );
+        }
+    }
+
+    #[test]
+    fn persisted_session_clock_drift_cannot_expose_a_credential_or_grant() {
+        let root = temp_root("persisted-clock-drift");
+        let path = remote_easyconnect_session_store_path(&root);
+        let exact = session("persisted-clock");
+        let now = "2026-07-09T16:30:00Z";
+        let store = FileBackedRemoteEasyconnectPairedSessionStore::new(&path);
+        for drift in [
+            "malformed-issued",
+            "noncanonical-signed-minute",
+            "malformed-expiry",
+            "malformed-renewal",
+            "malformed-revocation",
+            "future-issued",
+            "renew-before-issue",
+            "renew-at-expiry",
+            "expiry-before-issue",
+            "wrong-origin-expiry",
+        ] {
+            let mut invalid = exact.clone();
+            match drift {
+                "malformed-issued" => invalid.issued_at_utc = "not-a-timestamp".into(),
+                "noncanonical-signed-minute" => {
+                    invalid.issued_at_utc = "2026-07-09T16:+1:00Z".into()
+                }
+                "malformed-expiry" => invalid.expires_at_utc = "not-a-timestamp".into(),
+                "malformed-renewal" => invalid.renew_after_utc = "not-a-timestamp".into(),
+                "malformed-revocation" => invalid.revoked_at_utc = Some("not-a-timestamp".into()),
+                "future-issued" => invalid.issued_at_utc = "2026-07-09T16:31:00Z".into(),
+                "renew-before-issue" => invalid.renew_after_utc = "2026-07-09T16:09:59Z".into(),
+                "renew-at-expiry" => invalid.renew_after_utc = invalid.expires_at_utc.clone(),
+                "expiry-before-issue" => invalid.expires_at_utc = "2026-07-09T16:09:59Z".into(),
+                "wrong-origin-expiry" => {
+                    invalid.auth_provider = RemoteEasyconnectAuthProvider::Pistis;
+                    invalid.originating_authority_expires_at_utc =
+                        Some("2026-07-09T16:30:00Z".into());
+                }
+                _ => unreachable!(),
+            }
+            write_store(
+                &path,
+                &RemoteEasyconnectPairedSessionStoreFile {
+                    schema_version: REMOTE_EASYCONNECT_SESSION_SCHEMA.to_string(),
+                    sessions: vec![invalid],
+                },
+            )
+            .unwrap();
+            let before = std::fs::read(&path).unwrap();
+            assert!(
+                store.active_s3_credentials(now).unwrap().is_empty(),
+                "{drift}"
+            );
+            assert!(
+                store
+                    .authorize_write(
+                        &exact.session_id,
+                        "zymo_fecal_2025.05",
+                        &actor("stephen", ["mnemosyne"]),
+                        now
+                    )
+                    .is_err(),
+                "{drift}"
+            );
+            assert!(
+                store
+                    .authorize_completion(
+                        &exact.session_id,
+                        &exact.renewal_token,
+                        "zymo_fecal_2025.05",
+                        now
+                    )
+                    .is_err(),
+                "{drift}"
+            );
+            assert!(
+                store
+                    .authorize_control(
+                        &exact.credentials.access_key_id,
+                        "session-token",
+                        "zymo_fecal_2025.05",
+                        "",
+                        RemoteEasyconnectControlOperation::ObjectSnapshot,
+                        now
+                    )
+                    .is_err(),
+                "{drift}"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), before, "{drift}");
+        }
+        write_store(
+            &path,
+            &RemoteEasyconnectPairedSessionStoreFile {
+                schema_version: REMOTE_EASYCONNECT_SESSION_SCHEMA.to_string(),
+                sessions: vec![exact.clone()],
+            },
+        )
+        .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert_eq!(store.active_s3_credentials(now).unwrap().len(), 2);
+        assert!(store.active_s3_credentials("not-a-timestamp").is_err());
+        assert!(store.revoke(&exact.session_id, "not-a-timestamp").is_err());
+        let mut renewal = renewal_request("2026-07-10T04:00:00Z");
+        renewal.session_id = exact.session_id;
+        renewal.renew_after_utc = "not-a-timestamp".into();
+        assert!(store.renew(renewal).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        cleanup(&root);
+    }
 
     #[test]
     fn builds_store_path_under_state_dir() {

@@ -85,44 +85,110 @@ pub struct RemoteEasyconnectPairingRecord {
 impl RemoteEasyconnectPairingRecord {
     pub fn validate(&self) -> Result<(), RemoteEasyconnectPairingStoreError> {
         require_non_blank("pairing_id", &self.pairing_id)?;
-        require_non_blank("client_name", &self.client_name)?;
-        match (self.completion_mode, self.callback_url.as_deref()) {
-            (crate::api::RemoteEasyconnectCompletionMode::Callback, Some(callback_url)) => {
-                require_non_blank("callback_url", callback_url)?;
-            }
-            (crate::api::RemoteEasyconnectCompletionMode::Callback, None) => {
-                return Err(RemoteEasyconnectPairingStoreError::InvalidRecord {
-                    pairing_id: self.pairing_id.clone(),
-                    message: "callback completion requires a callback URL".to_string(),
-                });
-            }
-            (crate::api::RemoteEasyconnectCompletionMode::Polling, None) => {}
-            (crate::api::RemoteEasyconnectCompletionMode::Polling, Some(_)) => {
-                return Err(RemoteEasyconnectPairingStoreError::InvalidRecord {
-                    pairing_id: self.pairing_id.clone(),
-                    message: "polling completion must not retain a callback URL".to_string(),
-                });
-            }
+        crate::api::RemoteEasyconnectCreatePairingRequest {
+            client_name: self.client_name.clone(),
+            callback_url: self.callback_url.clone(),
+            completion_mode: self.completion_mode,
+            requested_object_store: self.requested_object_store.clone(),
+            requested_session_lifetime_seconds: self.requested_session_lifetime_seconds,
+            client_request_id: self.client_request_id.clone(),
         }
-        validate_optional_non_blank(
-            "requested_object_store",
-            self.requested_object_store.as_deref(),
-        )?;
-        validate_optional_non_blank("client_request_id", self.client_request_id.as_deref())?;
-        require_non_blank("created_at_utc", &self.created_at_utc)?;
-        require_non_blank("expires_at_utc", &self.expires_at_utc)?;
+        .validate()
+        .map_err(|_| {
+            self.invalid_record("persisted request violates the pairing creation contract")
+        })?;
+        let created = canonical_seconds("created_at_utc", &self.created_at_utc)?;
+        let expires = canonical_seconds("expires_at_utc", &self.expires_at_utc)?;
+        if !expires
+            .checked_sub(created)
+            .and_then(|duration| u64::try_from(duration).ok())
+            .is_some_and(|duration| {
+                duration > 0 && duration <= REMOTE_EASYCONNECT_PAIRING_TTL_SECONDS
+            })
+        {
+            return Err(self.invalid_record("pairing lifetime is outside the server-owned bound"));
+        }
         if let Some(approval) = &self.approval {
             approval.validate()?;
-            if approval.pairing_id != self.pairing_id {
+            self.validate_approval_binding(approval)?;
+        }
+        if let Some(exchange) = self.exchanged_at_utc.as_deref() {
+            let exchanged = canonical_seconds("exchanged_at_utc", exchange)?;
+            let approval_end = self
+                .approval
+                .as_ref()
+                .map(|approval| {
+                    canonical_seconds("approval_expires_at_utc", &approval.approval_expires_at_utc)
+                })
+                .transpose()?;
+            if exchanged < created
+                || exchanged >= expires
+                || approval_end.is_some_and(|end| exchanged >= end)
+            {
                 return Err(
-                    RemoteEasyconnectPairingStoreError::ApprovalPairingMismatch {
+                    self.invalid_record("exchange time is outside the original pairing approval")
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn invalid_record(&self, message: &str) -> RemoteEasyconnectPairingStoreError {
+        RemoteEasyconnectPairingStoreError::InvalidRecord {
+            pairing_id: self.pairing_id.clone(),
+            message: message.to_string(),
+        }
+    }
+
+    fn validate_approval_binding(
+        &self,
+        approval: &RemoteEasyconnectPairingApproval,
+    ) -> Result<(), RemoteEasyconnectPairingStoreError> {
+        if approval.pairing_id != self.pairing_id {
+            return Err(
+                RemoteEasyconnectPairingStoreError::ApprovalPairingMismatch {
+                    pairing_id: self.pairing_id.clone(),
+                    approval_pairing_id: approval.pairing_id.clone(),
+                },
+            );
+        }
+        // The passwordless host route already requires an explicit selected
+        // ObjectStore for Pistis. Do not allow persisted absence to bypass it;
+        // the optional legacy standalone request contract is unchanged.
+        if approval.context.auth_provider == crate::api::RemoteEasyconnectAuthProvider::Pistis
+            && self.requested_object_store.is_none()
+        {
+            return Err(
+                self.invalid_record("Pistis approval requires the original selected ObjectStore")
+            );
+        }
+        if let Some(requested) = self.requested_object_store.as_deref() {
+            if approval.context.allowed_object_stores.len() != 1
+                || approval.context.allowed_object_stores[0].object_store != requested
+            {
+                return Err(
+                    RemoteEasyconnectPairingStoreError::RequestedObjectStoreMismatch {
                         pairing_id: self.pairing_id.clone(),
-                        approval_pairing_id: approval.pairing_id.clone(),
+                        requested: requested.to_string(),
                     },
                 );
             }
         }
-        validate_optional_non_blank("exchanged_at_utc", self.exchanged_at_utc.as_deref())?;
+        // Approval's canonical expiry was checked by the approval validator.
+        // The original approval producer clamps it to these two bounds.
+        let approval_end =
+            canonical_seconds("approval_expires_at_utc", &approval.approval_expires_at_utc)?;
+        let created = canonical_seconds("created_at_utc", &self.created_at_utc)?;
+        let pairing_end = canonical_seconds("expires_at_utc", &self.expires_at_utc)?;
+        let host_end = canonical_seconds(
+            "host_session_expires_at_utc",
+            &approval.context.host_session_expires_at_utc,
+        )?;
+        if approval_end <= created || approval_end > pairing_end || approval_end > host_end {
+            return Err(
+                self.invalid_record("approval expiry exceeds its original pairing or host bound")
+            );
+        }
         Ok(())
     }
 }
@@ -138,7 +204,11 @@ pub struct RemoteEasyconnectPairingApproval {
 impl RemoteEasyconnectPairingApproval {
     pub fn validate(&self) -> Result<(), RemoteEasyconnectPairingStoreError> {
         require_non_blank("pairing_id", &self.pairing_id)?;
-        require_non_blank("approval_expires_at_utc", &self.approval_expires_at_utc)?;
+        canonical_seconds("approval_expires_at_utc", &self.approval_expires_at_utc)?;
+        canonical_seconds(
+            "host_session_expires_at_utc",
+            &self.context.host_session_expires_at_utc,
+        )?;
         require_non_blank("exchange_code", &self.exchange_code)?;
         self.context.validate().map_err(|error| {
             RemoteEasyconnectPairingStoreError::InvalidApprovalContext {
@@ -186,21 +256,33 @@ impl FileBackedRemoteEasyconnectPairingStore {
 fn pairing_status(
     pairing: &RemoteEasyconnectPairingRecord,
     now_utc: &str,
-) -> RemoteEasyconnectPairingStatusResponse {
-    let approval_expired = pairing
+) -> Result<RemoteEasyconnectPairingStatusResponse, RemoteEasyconnectPairingStoreError> {
+    // Validate the same persisted record before comparing any timestamps or
+    // revealing the browser/CLI exchange capability.
+    pairing.validate()?;
+    let now = canonical_seconds("now_utc", now_utc)?;
+    if now < canonical_seconds("created_at_utc", &pairing.created_at_utc)? {
+        return Err(pairing.invalid_record("pairing has not yet been created"));
+    }
+    let approval_end = pairing
         .approval
         .as_ref()
-        .is_some_and(|approval| approval.approval_expires_at_utc.as_str() <= now_utc);
+        .map(|approval| {
+            canonical_seconds("approval_expires_at_utc", &approval.approval_expires_at_utc)
+        })
+        .transpose()?;
+    let approval_expired = approval_end.is_some_and(|end| end <= now);
+    let pairing_end = canonical_seconds("expires_at_utc", &pairing.expires_at_utc)?;
     let state = if pairing.exchanged_at_utc.is_some() {
         RemoteEasyconnectPairingState::Exchanged
-    } else if pairing.expires_at_utc.as_str() <= now_utc || approval_expired {
+    } else if pairing_end <= now || approval_expired {
         RemoteEasyconnectPairingState::Expired
     } else if pairing.approval.is_some() {
         RemoteEasyconnectPairingState::Approved
     } else {
         RemoteEasyconnectPairingState::Pending
     };
-    RemoteEasyconnectPairingStatusResponse {
+    Ok(RemoteEasyconnectPairingStatusResponse {
         pairing_id: pairing.pairing_id.clone(),
         state,
         expires_at_utc: pairing.expires_at_utc.clone(),
@@ -214,7 +296,7 @@ fn pairing_status(
         } else {
             None
         },
-    }
+    })
 }
 
 impl RemoteEasyconnectPairingStore for FileBackedRemoteEasyconnectPairingStore {
@@ -235,7 +317,7 @@ impl RemoteEasyconnectPairingStore for FileBackedRemoteEasyconnectPairingStore {
         approved_at_utc: &str,
     ) -> Result<RemoteEasyconnectPairingRecord, RemoteEasyconnectPairingStoreError> {
         approval.validate()?;
-        require_non_blank("approved_at_utc", approved_at_utc)?;
+        let approved_at = canonical_seconds("approved_at_utc", approved_at_utc)?;
         let _guard = self.lock.lock().expect("pairing store lock poisoned");
         let mut store = read_store(&self.path)?;
         let Some(pairing) = store.pairing_mut(&approval.pairing_id) else {
@@ -244,27 +326,31 @@ impl RemoteEasyconnectPairingStore for FileBackedRemoteEasyconnectPairingStore {
             });
         };
         ensure_pairing_usable(pairing, approved_at_utc)?;
-        if approval.context.host_session_expires_at_utc.as_str() <= approved_at_utc {
+        let host_expiry = canonical_seconds(
+            "host_session_expires_at_utc",
+            &approval.context.host_session_expires_at_utc,
+        )?;
+        if host_expiry <= approved_at {
             return Err(RemoteEasyconnectPairingStoreError::ApprovalExpired {
                 pairing_id: pairing.pairing_id.clone(),
                 expired_at_utc: approval.context.host_session_expires_at_utc.clone(),
             });
         }
-        approval.approval_expires_at_utc = approval
-            .approval_expires_at_utc
-            .min(pairing.expires_at_utc.clone())
-            .min(approval.context.host_session_expires_at_utc.clone());
-        if let Some(requested) = pairing.requested_object_store.as_deref() {
-            if approval.context.allowed_object_stores.len() != 1
-                || approval.context.allowed_object_stores[0].object_store != requested
-            {
-                return Err(
-                    RemoteEasyconnectPairingStoreError::RequestedObjectStoreMismatch {
-                        pairing_id: pairing.pairing_id.clone(),
-                        requested: requested.to_string(),
-                    },
-                );
-            }
+        let approval_expiry =
+            canonical_seconds("approval_expires_at_utc", &approval.approval_expires_at_utc)?
+                .min(canonical_seconds(
+                    "expires_at_utc",
+                    &pairing.expires_at_utc,
+                )?)
+                .min(host_expiry);
+        approval.approval_expires_at_utc =
+            dasobjectstore_core::utc::format_utc_timestamp_seconds(approval_expiry);
+        pairing.validate_approval_binding(&approval)?;
+        if approval_expiry <= approved_at {
+            return Err(RemoteEasyconnectPairingStoreError::ApprovalExpired {
+                pairing_id: pairing.pairing_id.clone(),
+                expired_at_utc: approval.approval_expires_at_utc,
+            });
         }
         pairing.approval = Some(approval);
         let approved = pairing.clone();
@@ -278,7 +364,7 @@ impl RemoteEasyconnectPairingStore for FileBackedRemoteEasyconnectPairingStore {
         now_utc: &str,
     ) -> Result<RemoteEasyconnectPairingStatusResponse, RemoteEasyconnectPairingStoreError> {
         require_non_blank("pairing_id", pairing_id)?;
-        require_non_blank("now_utc", now_utc)?;
+        canonical_seconds("now_utc", now_utc)?;
         let _guard = self.lock.lock().expect("pairing store lock poisoned");
         let store = read_store(&self.path)?;
         let Some(pairing) = store
@@ -290,7 +376,7 @@ impl RemoteEasyconnectPairingStore for FileBackedRemoteEasyconnectPairingStore {
                 pairing_id: pairing_id.to_string(),
             });
         };
-        Ok(pairing_status(pairing, now_utc))
+        pairing_status(pairing, now_utc)
     }
 
     fn status_by_browser_handoff(
@@ -299,7 +385,7 @@ impl RemoteEasyconnectPairingStore for FileBackedRemoteEasyconnectPairingStore {
         now_utc: &str,
     ) -> Result<RemoteEasyconnectPairingStatusResponse, RemoteEasyconnectPairingStoreError> {
         require_non_blank("browser_handoff_reference", browser_handoff_reference)?;
-        require_non_blank("now_utc", now_utc)?;
+        canonical_seconds("now_utc", now_utc)?;
         let _guard = self.lock.lock().expect("pairing store lock poisoned");
         let store = read_store(&self.path)?;
         let pairing = store
@@ -307,7 +393,7 @@ impl RemoteEasyconnectPairingStore for FileBackedRemoteEasyconnectPairingStore {
             .iter()
             .find(|pairing| pairing.browser_handoff_reference == browser_handoff_reference)
             .ok_or(RemoteEasyconnectPairingStoreError::BrowserHandoffUnavailable)?;
-        let status = pairing_status(pairing, now_utc);
+        let status = pairing_status(pairing, now_utc)?;
         if status.state != RemoteEasyconnectPairingState::Pending {
             return Err(RemoteEasyconnectPairingStoreError::BrowserHandoffUnavailable);
         }
@@ -359,7 +445,7 @@ fn validate_exchange_request(
 ) -> Result<(), RemoteEasyconnectPairingStoreError> {
     require_non_blank("pairing_id", &request.pairing_id)?;
     require_non_blank("exchange_code", &request.exchange_code)?;
-    require_non_blank("exchanged_at_utc", &request.exchanged_at_utc)
+    canonical_seconds("exchanged_at_utc", &request.exchanged_at_utc).map(|_| ())
 }
 
 fn validate_exchange(
@@ -377,7 +463,9 @@ fn validate_exchange(
             pairing_id: request.pairing_id.clone(),
         });
     }
-    if approval.approval_expires_at_utc <= request.exchanged_at_utc {
+    if canonical_seconds("approval_expires_at_utc", &approval.approval_expires_at_utc)?
+        <= canonical_seconds("exchanged_at_utc", &request.exchanged_at_utc)?
+    {
         return Err(RemoteEasyconnectPairingStoreError::ApprovalExpired {
             pairing_id: pairing.pairing_id.clone(),
             expired_at_utc: approval.approval_expires_at_utc.clone(),
@@ -397,6 +485,9 @@ pub enum RemoteEasyconnectPairingStoreError {
         message: String,
     },
     BlankField {
+        field: &'static str,
+    },
+    InvalidTimestamp {
         field: &'static str,
     },
     InvalidGrant {
@@ -469,6 +560,7 @@ impl std::fmt::Display for RemoteEasyconnectPairingStoreError {
                 )
             }
             Self::BlankField { field } => write!(formatter, "{field} must not be blank"),
+            Self::InvalidTimestamp { field } => write!(formatter, "{field} must be canonical UTC"),
             Self::InvalidGrant {
                 pairing_id,
                 message,
@@ -606,13 +698,16 @@ impl RemoteEasyconnectPairingStoreFile {
     }
 
     fn prune_terminal(&mut self, now_utc: &str) {
+        let seconds = |value: &str| canonical_seconds("retained_expiry", value).ok();
+        let Some(now) = seconds(now_utc) else {
+            return;
+        };
         self.pairings.retain(|pairing| {
             pairing.exchanged_at_utc.is_none()
-                && pairing.expires_at_utc.as_str() > now_utc
-                && pairing
-                    .approval
-                    .as_ref()
-                    .is_none_or(|approval| approval.approval_expires_at_utc.as_str() > now_utc)
+                && seconds(&pairing.expires_at_utc).is_none_or(|expires| expires > now)
+                && pairing.approval.as_ref().is_none_or(|approval| {
+                    seconds(&approval.approval_expires_at_utc).is_none_or(|expires| expires > now)
+                })
         });
     }
 }
@@ -716,7 +811,12 @@ fn ensure_pairing_usable(
     pairing: &RemoteEasyconnectPairingRecord,
     now_utc: &str,
 ) -> Result<(), RemoteEasyconnectPairingStoreError> {
-    if pairing.expires_at_utc.as_str() <= now_utc {
+    pairing.validate()?;
+    let now = canonical_seconds("now_utc", now_utc)?;
+    if now < canonical_seconds("created_at_utc", &pairing.created_at_utc)? {
+        return Err(pairing.invalid_record("pairing has not yet been created"));
+    }
+    if canonical_seconds("expires_at_utc", &pairing.expires_at_utc)? <= now {
         return Err(RemoteEasyconnectPairingStoreError::PairingExpired {
             pairing_id: pairing.pairing_id.clone(),
             expired_at_utc: pairing.expires_at_utc.clone(),
@@ -743,14 +843,13 @@ fn require_non_blank(
     Ok(())
 }
 
-fn validate_optional_non_blank(
+fn canonical_seconds(
     field: &'static str,
-    value: Option<&str>,
-) -> Result<(), RemoteEasyconnectPairingStoreError> {
-    if value.is_some_and(|value| value.trim().is_empty()) {
-        return Err(RemoteEasyconnectPairingStoreError::BlankField { field });
-    }
-    Ok(())
+    value: &str,
+) -> Result<i64, RemoteEasyconnectPairingStoreError> {
+    dasobjectstore_core::utc::parse_canonical_utc_timestamp_seconds(value)
+        .filter(|seconds| dasobjectstore_core::utc::format_utc_timestamp_seconds(*seconds) == value)
+        .ok_or(RemoteEasyconnectPairingStoreError::InvalidTimestamp { field })
 }
 
 pub fn session_credentials_from_store_credentials(
@@ -1015,20 +1114,20 @@ mod tests {
         store
             .approve(
                 approval("pairing-atomic", "requested-store"),
-                "2026-07-28T10:01:00Z",
+                "2099-07-28T10:01:00Z",
             )
             .expect("approved");
         let exchange = super::RemoteEasyconnectPairingExchange {
             pairing_id: "pairing-atomic".to_string(),
             exchange_code: "exchange-secret".to_string(),
-            exchanged_at_utc: "2026-07-28T10:02:00Z".to_string(),
+            exchanged_at_utc: "2099-07-28T10:02:00Z".to_string(),
         };
         store
             .prepare_exchange(&exchange)
             .expect("preparation validates");
         assert_eq!(
             store
-                .status("pairing-atomic", "2026-07-28T10:02:00Z")
+                .status("pairing-atomic", "2099-07-28T10:02:00Z")
                 .expect("status")
                 .state,
             crate::RemoteEasyconnectPairingState::Approved
@@ -1036,7 +1135,7 @@ mod tests {
         store.commit_exchange(exchange).expect("commit consumes");
         assert_eq!(
             store
-                .status("pairing-atomic", "2026-07-28T10:02:01Z")
+                .status("pairing-atomic", "2099-07-28T10:02:01Z")
                 .expect("status")
                 .state,
             crate::RemoteEasyconnectPairingState::Exchanged
@@ -1089,6 +1188,189 @@ mod tests {
             approval_expires_at_utc: "2099-07-28T10:03:00Z".to_string(),
             exchange_code: "exchange-secret".to_string(),
         }
+    }
+
+    #[test]
+    fn persisted_pairing_grant_drift_cannot_release_or_consume_exchange() {
+        let root = root();
+        let path = root.join("pairings.json");
+        let store = FileBackedRemoteEasyconnectPairingStore::new(&path);
+        let exchange = super::RemoteEasyconnectPairingExchange {
+            pairing_id: "persisted-pairing".into(),
+            exchange_code: "exchange-secret".into(),
+            exchanged_at_utc: "2099-07-28T10:02:00Z".into(),
+        };
+
+        // Model older or invalid persisted records, not an approved request.
+        // File reload must not grant a different ObjectStore or disclose the
+        // exchange capability, even if the stored approval code matches.
+        let mut exact = pairing(&exchange.pairing_id);
+        exact.approval = Some(approval(&exchange.pairing_id, "requested-store"));
+        for drift in [
+            "wrong-store",
+            "extra-store",
+            "missing-grant",
+            "wrong-pairing",
+            "missing-pistis-selection",
+            "malformed-created",
+            "noncanonical-signed-hour",
+            "malformed-pairing-expiry",
+            "malformed-approval-expiry",
+            "malformed-host-expiry",
+            "approval-past-pairing",
+            "approval-past-host",
+            "approval-before-created",
+            "pairing-too-long",
+            "pairing-nonpositive",
+            "future-created",
+            "malformed-exchange",
+            "invalid-requested-duration",
+        ] {
+            let mut invalid = exact.clone();
+            let approval = invalid.approval.as_mut().unwrap();
+            match drift {
+                "wrong-store" => {
+                    approval.context.allowed_object_stores[0].object_store =
+                        "different-store".into()
+                }
+                "extra-store" => {
+                    let mut extra = approval.context.allowed_object_stores[0].clone();
+                    extra.object_store = "different-store".into();
+                    approval.context.allowed_object_stores.push(extra);
+                }
+                "missing-grant" => approval.context.allowed_object_stores.clear(),
+                "wrong-pairing" => approval.pairing_id = "different-pairing".into(),
+                "missing-pistis-selection" => invalid.requested_object_store = None,
+                "malformed-created" => invalid.created_at_utc = "not-a-timestamp".into(),
+                "noncanonical-signed-hour" => {
+                    invalid.created_at_utc = "2099-07-28T+0:00:00Z".into()
+                }
+                "malformed-pairing-expiry" => invalid.expires_at_utc = "not-a-timestamp".into(),
+                "malformed-approval-expiry" => {
+                    approval.approval_expires_at_utc = "not-a-timestamp".into()
+                }
+                "malformed-host-expiry" => {
+                    approval.context.host_session_expires_at_utc = "not-a-timestamp".into()
+                }
+                "approval-past-pairing" => {
+                    approval.approval_expires_at_utc = "2099-07-28T10:05:01Z".into();
+                    approval.context.host_session_expires_at_utc = "2099-07-28T10:06:00Z".into();
+                }
+                "approval-past-host" => {
+                    approval.context.host_session_expires_at_utc = "2099-07-28T10:02:59Z".into()
+                }
+                "approval-before-created" => {
+                    approval.approval_expires_at_utc = "2099-07-28T09:59:59Z".into()
+                }
+                "pairing-too-long" => invalid.expires_at_utc = "2099-07-28T10:05:01Z".into(),
+                "pairing-nonpositive" => invalid.expires_at_utc = invalid.created_at_utc.clone(),
+                "future-created" => {
+                    invalid.created_at_utc = "2099-07-28T10:02:01Z".into();
+                    invalid.expires_at_utc = "2099-07-28T10:07:01Z".into();
+                }
+                "malformed-exchange" => invalid.exchanged_at_utc = Some("not-a-timestamp".into()),
+                "invalid-requested-duration" => {
+                    invalid.requested_session_lifetime_seconds = Some(u64::MAX)
+                }
+                _ => unreachable!(),
+            }
+            write_store(
+                &path,
+                &RemoteEasyconnectPairingStoreFile {
+                    schema_version: REMOTE_EASYCONNECT_PAIRING_SCHEMA,
+                    pairings: vec![invalid],
+                },
+            )
+            .unwrap();
+            let before = fs::read(&path).unwrap();
+            assert!(
+                store
+                    .status(&exchange.pairing_id, &exchange.exchanged_at_utc)
+                    .is_err(),
+                "{drift}"
+            );
+            assert!(store.prepare_exchange(&exchange).is_err(), "{drift}");
+            assert!(store.commit_exchange(exchange.clone()).is_err(), "{drift}");
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                before,
+                "{drift} changed persisted bytes"
+            );
+        }
+        write_store(
+            &path,
+            &RemoteEasyconnectPairingStoreFile {
+                schema_version: REMOTE_EASYCONNECT_PAIRING_SCHEMA,
+                pairings: vec![exact.clone()],
+            },
+        )
+        .unwrap();
+        let expired = super::RemoteEasyconnectPairingExchange {
+            exchanged_at_utc: "2099-07-28T10:03:00Z".into(),
+            ..exchange.clone()
+        };
+        assert!(matches!(
+            store.prepare_exchange(&expired),
+            Err(RemoteEasyconnectPairingStoreError::ApprovalExpired { .. })
+        ));
+        assert_eq!(store.prepare_exchange(&exchange).unwrap(), exact);
+        store.commit_exchange(exchange.clone()).unwrap();
+        assert!(matches!(
+            store.prepare_exchange(&exchange),
+            Err(RemoteEasyconnectPairingStoreError::PairingAlreadyExchanged { .. })
+        ));
+        assert!(matches!(
+            store.commit_exchange(exchange),
+            Err(RemoteEasyconnectPairingStoreError::PairingAlreadyExchanged { .. })
+        ));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn canonical_pairing_clock_and_legacy_standalone_selection_are_independent() {
+        let root = root();
+        let path = root.join("pairings.json");
+        let store = FileBackedRemoteEasyconnectPairingStore::new(&path);
+        let mut pending = pairing("legacy-optional");
+        pending.requested_object_store = None;
+        store.create(pending.clone()).unwrap();
+        let before = fs::read(&path).unwrap();
+        let approved = approval(&pending.pairing_id, "requested-store");
+        assert!(store
+            .approve(approved.clone(), "2099-07-28T10:01:00Z")
+            .is_err());
+        assert!(store
+            .status_by_browser_handoff(&pending.browser_handoff_reference, "not-a-timestamp")
+            .is_err());
+        assert!(store
+            .status_by_browser_handoff(&pending.browser_handoff_reference, "2099-07-28T09:59:59Z")
+            .is_err());
+        assert!(store
+            .status(&pending.pairing_id, "not-a-timestamp")
+            .is_err());
+        assert!(store.approve(approved.clone(), "not-a-timestamp").is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let mut standalone = approved;
+        standalone.context.auth_provider =
+            crate::api::RemoteEasyconnectAuthProvider::StandaloneLocalUser;
+        assert!(
+            store
+                .approve(standalone.clone(), "2099-07-28T10:03:00Z")
+                .is_err(),
+            "already expired approval must never be written"
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+        store.approve(standalone, "2099-07-28T10:01:00Z").unwrap();
+        let approved_bytes = fs::read(&path).unwrap();
+        let request = super::RemoteEasyconnectPairingExchange {
+            pairing_id: pending.pairing_id,
+            exchange_code: "exchange-secret".into(),
+            exchanged_at_utc: "not-a-timestamp".into(),
+        };
+        assert!(store.prepare_exchange(&request).is_err());
+        assert!(store.commit_exchange(request).is_err());
+        assert_eq!(fs::read(&path).unwrap(), approved_bytes);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

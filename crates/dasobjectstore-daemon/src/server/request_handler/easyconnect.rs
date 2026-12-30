@@ -941,6 +941,16 @@ where
             .map_err(RemoteEasyconnectExchangeDispatchError::SessionStore)?
         {
             existing
+                .validate_prepared_exchange(
+                    &pairing.pairing_id,
+                    &pairing.created_at_utc,
+                    &approval.context,
+                    exchanged_at_utc,
+                    &expires_at_utc,
+                    requested_lifetime_seconds,
+                )
+                .map_err(RemoteEasyconnectExchangeDispatchError::SessionStore)?;
+            existing
         } else {
             let credentials = temporary_s3_session_credentials().map_err(|message| {
                 RemoteEasyconnectExchangeDispatchError::InvalidRequest { message }
